@@ -64,8 +64,8 @@ export const authorityOf = (target: Pick<Target, "host" | "port" | "secure">) =>
 const transient = new Set(["EAI_AGAIN", "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "ENETDOWN", "EPIPE"]);
 
 // One setup budget per inbound request. Never time out an accepted turn just to retry it.
-async function withRetry<T>(signal: AbortSignal, attempt: (retry: number, timeout: number) => Promise<T>): Promise<T> {
-  const deadline = performance.now() + 8000;
+async function withRetry<T>(signal: AbortSignal, attempt: (retry: number, timeout: number) => Promise<T>, budget = 8000): Promise<T> {
+  const deadline = performance.now() + budget;
   let last: unknown;
   for (let retry = 0; ; retry++) {
     signal.throwIfAborted();
@@ -75,16 +75,16 @@ async function withRetry<T>(signal: AbortSignal, attempt: (retry: number, timeou
       return await attempt(retry, Math.min(3000, remaining));
     } catch (error) {
       const delay = Math.floor(Math.min(2000, 250 * 2 ** retry) * (0.8 + Math.random() * 0.4));
-      if (!(error as Retryable)?.retryable || retry >= 6 || signal.aborted || performance.now() + delay >= deadline) throw error;
+      if (!(error as Retryable)?.retryable || retry >= 6 + Math.ceil(Math.max(0, budget - 8000) / 1500) || signal.aborted || performance.now() + delay >= deadline) throw error;
       last = error;
       await sleep(delay, undefined, { signal });
     }
   }
 }
 
-async function dial(target: Target, signal: AbortSignal, h2: boolean, timeout: number) {
+async function dial(target: Target, signal: AbortSignal, h2: boolean, timeout: number, trace?: SetupTrace) {
   try {
-    return await connectUpstream(target.via, target.host, signal, target.port, target.secure, h2 ? ["h2", "http/1.1"] : ["http/1.1"], timeout);
+    return await connectUpstream(target.via, target.host, signal, target.port, target.secure, h2 ? ["h2", "http/1.1"] : ["http/1.1"], timeout, trace ? step => { trace.phase = step; } : undefined);
   } catch (error) {
     if (transient.has((error as NodeJS.ErrnoException).code ?? "")) throw retryable(error);
     throw error;
@@ -97,24 +97,29 @@ export function connectWebSocket(target: Target, signal: AbortSignal) {
 }
 
 // Per-request counters only. Never retain an Error, body, host or headers here.
-export type SetupTrace = { attempts: number; stage: "connect" | "dispatch" | "headers" | "refused"; lastFailure?: string };
+export type SetupTrace = { attempts: number; stage: "connect" | "dispatch" | "headers" | "refused"; lastFailure?: string; budget?: number; phase?: string; failedAt?: string; proxy?: boolean };
 
 export function sendUpstream(target: Target, out: Outgoing, signal: AbortSignal, trace?: SetupTrace): Promise<Answer> {
   return withRetry(signal, async (retries, timeout) => {
-    if (trace) { trace.attempts++; trace.stage = "connect"; }
+    if (trace) { trace.attempts++; trace.stage = "connect"; trace.proxy = !!target.via; }
     try {
       const answer = await sendOnce(target, out, signal, retries === 0, timeout, trace);
-      if (trace) trace.stage = "headers";
+      if (trace) { trace.stage = "headers"; trace.phase = "stream"; }
       return { ...answer, retries };
     } catch (error) {
       if (trace) {
         const code = (error as NodeJS.ErrnoException)?.code ?? "";
         if ((error as Retryable)?.retryable && trace.stage !== "connect") trace.stage = "refused";
-        trace.lastFailure = transient.has(code) ? code : "other";
+        trace.failedAt = trace.phase;
+        const reset = (error as { reset?: string })?.reset;
+        if (reset && ["H2_INTERNAL_ERROR","H2_PROTOCOL_ERROR","H2_ENHANCE_YOUR_CALM"].includes(reset)) {
+          trace.failedAt = "HTTP/2";
+          trace.lastFailure = reset;
+        } else trace.lastFailure = transient.has(code) || ["ENOTFOUND","CERT_HAS_EXPIRED","ERR_TLS_CERT_ALTNAME_INVALID"].includes(code) ? code : "other";
       }
       throw error;
     }
-  });
+  }, trace?.budget);
 }
 
 async function sendOnce(target: Target, out: Outgoing, signal: AbortSignal, reuse: boolean, timeout: number, trace?: SetupTrace): Promise<Omit<Answer, "retries">> {
@@ -126,14 +131,14 @@ async function sendOnce(target: Target, out: Outgoing, signal: AbortSignal, reus
   if (h2 && reuse) {
     const pooled = pick(key);
     if (pooled) {
-      if (trace) trace.stage = "dispatch";
+      if (trace) { trace.stage = "dispatch"; trace.phase = "request"; }
       return onHttp2(pooled, target, out, signal, true, 0);
     }
   }
   const started = Date.now();
-  const socket = await dial(target, signal, h2, timeout);
+  const socket = await dial(target, signal, h2, timeout, trace);
   if (signal.aborted) { socket.destroy(); signal.throwIfAborted(); }
-  if (trace) trace.stage = "dispatch";
+  if (trace) { trace.stage = "dispatch"; trace.phase = "request"; }
   const connectMs = Date.now() - started;
   if (h2 && (socket as tls.TLSSocket).alpnProtocol === "h2") return onHttp2(adopt(key, target, socket), target, out, signal, false, connectMs);
   if (h2) {
@@ -251,7 +256,15 @@ function onHttp2(pooled: Pooled, target: Target, out: Outgoing, signal: AbortSig
       resolve({ status, headers: back, body, proto: "h2", reused, connectMs, cancel });
     });
     // A refused stream (also one past the last a closing connection accepted) never reached the service.
-    const failed = (error: Error) => reject(!started && stream.rstCode === NGHTTP2_REFUSED_STREAM ? retryable(error) : error);
+    const failed = (error: Error) => {
+      if (!started && stream.rstCode === NGHTTP2_REFUSED_STREAM) return reject(retryable(error));
+      const reset = new Map([
+        [http2.constants.NGHTTP2_INTERNAL_ERROR, "H2_INTERNAL_ERROR"],
+        [http2.constants.NGHTTP2_PROTOCOL_ERROR, "H2_PROTOCOL_ERROR"],
+        [http2.constants.NGHTTP2_ENHANCE_YOUR_CALM, "H2_ENHANCE_YOUR_CALM"],
+      ]).get(stream.rstCode);
+      reject(reset ? Object.assign(error, { reset }) : error);
+    };
     stream.once("error", failed);
     stream.once("close", () => failed(new Error(`upstream closed the request (HTTP/2 code ${stream.rstCode ?? "none"})`)));
     if (out.body?.length) stream.end(out.body);

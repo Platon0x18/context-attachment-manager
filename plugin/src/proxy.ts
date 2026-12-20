@@ -48,6 +48,7 @@ import { REMEMBERED, type SentPrefix } from "./adapters/protocols/anthropic-mess
 import { readThinkingRecord, recordSent, writeThinkingRecord, type ThinkingRecord } from "./adapters/protocols/anthropic-messages/thinking.ts";
 import { decodeBodyAsync, encodeBodyAsync, HOP_BY_HOP, log, outboundProxy, ownRequest, parseBodyAsync, readSystemProxyAsync, redactImages, type ParsedBody } from "./core/engine/transport.ts";
 import { connectWebSocket, sendUpstream, type SetupTrace } from "./core/engine/upstream.ts";
+import { networkPanel } from "./core/engine/network-panel.ts";
 import { BodyTooLarge, readManagedBody, requestLimit } from "./core/engine/request-body.ts";
 import { isEntryPoint } from "./core/entry.ts";
 import { LruCache } from "./core/memory.ts";
@@ -240,6 +241,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
   // Experimental, scoped to this data directory. HTTP can convey a terminal
   // error before response headers, unlike a lost WebSocket connection.
   const stopReplay = existsSync(join(root, "codex-stop-replay"));
+  const network = networkPanel(root);
   const interrupted = new LruCache<number>(256);
   // Compare consecutive wire bodies only within a turn. No digest or key in logs.
   const compareKey = stopReplay ? randomBytes(32) : null;
@@ -406,6 +408,16 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
   }, 500).unref();
 
   const onRequest = (req: http.IncomingMessage, res: http.ServerResponse) => {
+    if (stopReplay && req.url === "/__cam/network") {
+      if (req.method !== "GET" || !ownRequest(req.headers) || req.headers.origin !== undefined ||
+          !["none", "same-origin", undefined].includes(req.headers["sec-fetch-site"] as string | undefined)) {
+        res.writeHead(403).end(); return;
+      }
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control":"no-store",
+        "content-security-policy":"default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'" });
+      res.end(network.html());
+      return;
+    }
     if (req.url === "/__cam/health") {
       if (!ready) { res.writeHead(503).end(); return; }
       const clientRoot = req.headers["x-cam-data-dir-id"];
@@ -564,7 +576,8 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     let responseBytes = 0;
     let status = 0;
     let finished = false;
-    const setupTrace: SetupTrace | undefined = guarded ? { attempts: 0, stage: "connect" } : undefined;
+    const setupTrace: SetupTrace | undefined = guarded ? { attempts: 0, stage: "connect", budget: network.budget } : undefined;
+    if (setupTrace) network.start(id, setupTrace);
     let extra: Json = setupTrace ? { setupTrace } : {};
     const dumpName = (suffix: string) => join(dumpDir!, `${new Date(started).toISOString().replaceAll(":", "-")}-${id}${suffix}`);
     let decodedBytes: number | null = null;
@@ -590,6 +603,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     const finish = (error?: string) => {
       if (finished) return;
       finished = true;
+      if (setupTrace) network.end(id, status, error);
       try {
         if (resolveSizes && claudeSession) {
           try { imageSizes = resolveSizes(loadClaudeIndex(claudeSession, claudeHome(), stableIdTimes(claudeSelectionDirOf()))); }

@@ -3,7 +3,7 @@
 // service or model is contacted.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { writeFileSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import http from "node:http";
 import http2 from "node:http2";
 import { tmpdir } from "node:os";
@@ -25,6 +25,7 @@ type Seen = { sessions: number; pings: number; streams: Array<{ headers: http2.I
 
 async function fixture(t: TestContext, handler: (stream: http2.ServerHttp2Stream, headers: http2.IncomingHttpHeaders, seen: Seen) => void, env: Record<string, string> = {}) {
   const root = mkdtempSync(join(tmpdir(), "cam-h2-"));
+  if (env.TEST_GUARD) writeFileSync(join(root,"codex-stop-replay"),"");
   const seen: Seen = { sessions: 0, pings: 0, streams: [] };
   const upstream = http2.createServer();
   upstream.on("session", (session) => { seen.sessions++; session.on("ping", () => { seen.pings++; }); session.on("error", () => {}); });
@@ -166,4 +167,27 @@ for (const [how, breakOff] of [
     client.end("{}");
   }), "client hung after the upstream answer broke");
   assert.notEqual(outcome, "ended as if complete");
+});
+
+for (const reason of ["INTERNAL_ERROR","PROTOCOL_ERROR","ENHANCE_YOUR_CALM"] as const) {
+  for (const guard of [false,true]) test(`HTTP/2 ${reason}, guard=${guard}`, async t=>{
+    const {port,seen,root}=await fixture(t, stream=>stream.close(http2.constants[`NGHTTP2_${reason}`]),guard?{TEST_GUARD:"1"}:{});
+    const reply=await bounded(post(port,'{"input":[]}'),"reset");
+    assert.equal(reply.status,guard?400:502);
+    assert.equal(seen.streams.length,1);
+    if(guard) {
+      assert.equal(JSON.parse(reply.body.toString()).error.code,"cam_outcome_unknown");
+      assert.equal(logLines(root).find(r=>r.transport==="http").setupTrace.lastFailure,"H2_"+reason);
+      const page=await fetch("http://127.0.0.1:"+port+"/__cam/network");
+      assert.ok((await page.text()).includes("H2_"+reason));
+      assert.equal((await fetch("http://127.0.0.1:"+port+"/__cam/network",{headers:{origin:"https://example.org"}})).status,403);
+    } else assert.match(reply.body.toString(),/cannot reach chatgpt.com/);
+  });
+}
+for(const status of [403,429,502]) test("HTTP status from provider stays "+status,async t=>{
+  const {port,seen}=await fixture(t,stream=>{stream.respond({":status":status});stream.end("provider");},{TEST_GUARD:"1"});
+  const reply=await bounded(post(port,'{"input":[]}'),"status");
+  assert.equal(reply.status,status);
+  assert.equal(reply.body.toString(),"provider");
+  assert.equal(seen.streams.length,1);
 });
