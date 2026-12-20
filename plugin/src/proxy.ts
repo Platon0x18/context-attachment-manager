@@ -52,6 +52,7 @@ import { uploadLimit } from "./core/engine/adaptive.ts";
 import { networkPanel } from "./core/engine/network-panel.ts";
 import { BodyTooLarge, readManagedBody, requestLimit } from "./core/engine/request-body.ts";
 import { isEntryPoint } from "./core/entry.ts";
+import { responseEvents, toolHistory, provesProgress, type Fence } from "./core/engine/continuation.ts";
 import { LruCache } from "./core/memory.ts";
 import { migrateDataOnce } from "./core/migrate-data.ts";
 import { claudeRequestStatsDirOf, claudeSelectionDirOf, dataDir, pixelCacheDirOf, selectionDirOf } from "./core/paths.ts";
@@ -115,40 +116,6 @@ export function forwardHeaders(headers: IncomingHttpHeaders, upstream = UPSTREAM
   for (const [name, value] of Object.entries(headers)) if (value !== undefined && !HOP_BY_HOP.has(name) && !removed.has(name) && !name.startsWith("x-cam-")) out[name] = value;
   out.host = upstream;
   return out;
-}
-
-// Observe only small SSE line prefixes. A clean HTTP EOF can still cut off a
-// Responses turn. Never buffer an entire event or parse model output.
-function responseEvents() {
-  let prefix = "";
-  let completed = false;
-  let completionEvent = false;
-  let data = false;
-  const line = () => {
-    if (!prefix) {
-      if (completionEvent && data) completed = true;
-      completionEvent = data = false;
-    } else if (/^event:\s*response\.completed\s*$/.test(prefix)) {
-      completionEvent = true;
-    } else if (/^data:\s*\S/.test(prefix)) {
-      data = true;
-      if (/^data:\s*\{\s*"type"\s*:\s*"response\.completed"/.test(prefix)) completionEvent = true;
-    }
-    prefix = "";
-  };
-  return {
-    push(chunk: Buffer) {
-      for (let start = 0; start < chunk.length && !completed;) {
-        const end = chunk.indexOf(10, start);
-        prefix += chunk.toString("latin1", start, Math.min(end < 0 ? chunk.length : end, start + 192 - prefix.length));
-        if (end < 0) break;
-        if (prefix.endsWith("\r")) prefix = prefix.slice(0, -1);
-        line();
-        start = end + 1;
-      }
-    },
-    interrupted: () => !completed,
-  };
 }
 
 // Metadata only: counts and sizes, never text or image content.
@@ -244,7 +211,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
   const stopReplay = existsSync(join(root, "codex-stop-replay"));
   const network = networkPanel(root);
   const limitBytesH1 = stopReplay ? uploadLimit(root) : 0;
-  const interrupted = new LruCache<number>(256);
+  const interrupted = new LruCache<Fence>(256);
   // Compare consecutive wire bodies only within a turn. No digest or key in logs.
   const compareKey = stopReplay ? randomBytes(32) : null;
   const previousBody = new LruCache<string>(256);
@@ -548,8 +515,21 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     const guarded = stopReplay && platform === "codex" && req.method === "POST" && (imageRequest || /\/responses$/.test(path));
     const turnKey = guarded && typeof identity.threadId === "string" && identity.threadId && typeof identity.turnId === "string" && identity.turnId
       ? JSON.stringify([route.host, route.port, route.url.split("?")[0], identity.threadId, identity.turnId]) : null;
-    const rememberInterruption = () => {
-      if (turnKey) interrupted.set(turnKey, performance.now() + 300_000);
+    let history: ReturnType<typeof toolHistory>;
+    let fence: Fence | undefined;
+    let continuing = false;
+    const activeFence = () => {
+      const entry = turnKey ? interrupted.get(turnKey) : undefined;
+      return entry && entry.until > performance.now() ? entry : undefined;
+    };
+    const rememberInterruption = (calls?: Fence["calls"]) => {
+      if (!turnKey) return;
+      // Late close/error callbacks must not overwrite a newer request's fence.
+      const current = activeFence();
+      if (current && current !== fence) return;
+      if (!fence) fence = { until: performance.now() + 300_000 };
+      if (calls) fence.calls = calls;
+      interrupted.set(turnKey, fence);
     };
     const peer = req.method === "POST" ? handoffPeer(route, req.headers) : null;
     const appProfile = req.method === "POST" && platform === "antigravity" ? handoff.google.bootstrap(route,req.headers) : null;
@@ -590,6 +570,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     let resolveSizes: ReturnType<typeof prepareClaudeImageSizes> | undefined;
     // Keep only the counters and image references needed when the response ends.
     const measure = (bytes: number | null, json: Json | null) => {
+      if (turnKey && !imageRequest) history = toolHistory(json?.input);
       decodedBytes = bytes;
       if (bytes === null) return;
       try {
@@ -633,7 +614,8 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
       res.end(JSON.stringify({ error: { type: "cam_error", code, message } }));
       finish(code);
     };
-    if (turnKey && (interrupted.get(turnKey) ?? 0) > performance.now()) {
+    const initialFence = activeFence();
+    if (initialFence && !initialFence.calls) {
       req.resume();
       stop(false);
       return;
@@ -646,7 +628,11 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
       | { kind: "plain"; body: Buffer | null; raw?: Buffer; report: Json | null; edited: boolean; prefix?: SentPrefix };
     const connecting = new AbortController();
     res.once("close", () => {
-      if (!res.writableFinished) { connecting.abort(); finish("client closed before the response ended"); }
+      if (!res.writableFinished) {
+        if (setupTrace?.stage === "dispatch" || setupTrace?.stage === "headers") rememberInterruption();
+        connecting.abort();
+        finish("client closed before the response ended");
+      }
     });
     // Finish selection before contacting the provider. Only the outgoing body needs to stay
     // available for retries (upstream.ts), so large Codex histories can release the original as they stream in.
@@ -728,6 +714,15 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
       const usage = requestUsage(report, decodedBytes, edited ? raw?.length ?? report?.decodedAfter : decodedBytes);
       raw = undefined;
       const target = { host: upstream, port: route.port ?? (route.protocol === "http:" ? 80 : 443), secure: route.protocol !== "http:", via: viaOf(upstream) };
+      // Check and consume the proof synchronously just before dispatch, even
+      // if another request changed the fence while this body was being read.
+      const prior = activeFence();
+      if (prior) {
+        if (!provesProgress(prior, history)) { stop(false); return; }
+        continuing = true;
+        fence = { until: performance.now() + 300_000 };
+        interrupted.set(turnKey!, fence);
+      }
       if (turnKey && compareKey) {
         if (body && body.length <= 1024 * 1024) {
           const digest = createHmac("sha256", compareKey).update(body).digest("hex");
@@ -794,7 +789,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
         // Experiments only (--dump-requests): the response too, for its usage and what Anthropic changed.
         const captured: Buffer[] = [];
         const events = !imageRequest && turnKey && status === 200 && /^text\/event-stream\b/i.test(String(headers["content-type"])) &&
-          (!headers["content-encoding"] || headers["content-encoding"] === "identity") ? responseEvents() : null;
+          (!headers["content-encoding"] || headers["content-encoding"] === "identity") ? responseEvents(history, rememberInterruption) : null;
         stream.on("data", (chunk: Buffer) => {
           events?.push(chunk);
           responseBytes += chunk.length;
@@ -806,6 +801,9 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
             rememberInterruption();
             finish("cam_missing_completion");
             return;
+          }
+          if (events && !continuing && fence && turnKey && activeFence() === fence && !res.destroyed) {
+            interrupted.delete(turnKey);
           }
           if (appProfile) {
             if (responseBytes <= profileLimit) appProfile(status,Buffer.concat(captured),headers["content-encoding"] as string | undefined);

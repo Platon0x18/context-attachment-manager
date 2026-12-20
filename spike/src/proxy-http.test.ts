@@ -426,7 +426,7 @@ for (const failure of ["lost", "eof", "down", "disabled"]) test("Codex replay gu
     res.write('event: response.created\r\ndata: {"type":"response.created"}\r\n\r\n');
     if (accepted === 1) return res.end();
     res.write('event: response.comp');
-    res.end('leted\r\ndata: {"type":"response.completed"}\r\n\r\n');
+    res.end('leted\r\ndata: {"type":"response.completed","response":{"id":"resp_ok","status":"completed"}}\r\n\r\n');
   }, 0, [], failure === "down" ? 100 : 0, failure !== "disabled");
   const post = async (turn: string) => {
     const response = await fetch("http://127.0.0.1:" + port + "/backend-api/codex/responses", {
@@ -464,4 +464,31 @@ for (const failure of ["lost", "eof", "down", "disabled"]) test("Codex replay gu
   assert.equal(rows[1].phase, "blocked");
   assert.equal(rows[1].attempts, 0);
   assert.equal(rows.at(-1).sameWireBody, true);
+});
+
+test("guard allows only one verified continuation after terminal SSE and an abrupt close", async t => {
+  let accepted = 0;
+  const call = { type:"function_call", call_id:"fresh", name:"update_plan", arguments:"{}" };
+  const result = {type:"function_call_output",call_id:"fresh",output:"done"};
+  const { port } = await fixture(t, async (req, res) => {
+    await buffer(req);
+    accepted++;
+    res.writeHead(200, {"content-type":"text/event-stream"});
+    const response = {id:"resp_test", status:"completed", output:accepted===1?[call]:[]};
+    res.write("data: "+JSON.stringify({type:"response.completed",response})+"\n\n");
+    if (accepted === 1) setTimeout(()=>res.destroy(), 60);
+    else res.end();
+  },0,[],0,true);
+  const post = (input: unknown[]) => fetch("http://127.0.0.1:"+port+"/backend-api/codex/responses", {
+    method:"POST",headers:{"content-type":"application/json","x-codex-turn-metadata":JSON.stringify({thread_id:THREAD,turn_id:"same"})},
+    body:JSON.stringify({input,stream:true})
+  });
+  await assert.rejects((await post([])).text());
+  for (const input of [[],[result],[call],[call,{...result,call_id:"other"}],[{type:"message",role:"user",content:"changed"}]]) {
+    assert.equal((await post(input)).status,400);
+  }
+  const next = () => post([call,result]).then(r=>r.status);
+  assert.deepEqual((await Promise.all([next(),next()])).sort(),[200,400]);
+  assert.equal((await post([])).status,400);
+  assert.equal(accepted,2);
 });
