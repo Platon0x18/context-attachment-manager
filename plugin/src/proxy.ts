@@ -515,6 +515,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     const guarded = stopReplay && platform === "codex" && req.method === "POST" && (imageRequest || /\/responses$/.test(path));
     const turnKey = guarded && typeof identity.threadId === "string" && identity.threadId && typeof identity.turnId === "string" && identity.turnId
       ? JSON.stringify([route.host, route.port, route.url.split("?")[0], identity.threadId, identity.turnId]) : null;
+    let streaming = false;
     let history: ReturnType<typeof toolHistory>;
     let fence: Fence | undefined;
     let continuing = false;
@@ -527,7 +528,9 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
       // Late close/error callbacks must not overwrite a newer request's fence.
       const current = activeFence();
       if (current && current !== fence) return;
-      if (!fence) fence = { until: performance.now() + 300_000 };
+      if (!fence) fence = { until: 0 };
+      // Start the full protection window at interruption, even on a slow upload.
+      fence.until = performance.now() + 300_000;
       if (calls) fence.calls = calls;
       interrupted.set(turnKey, fence);
     };
@@ -570,7 +573,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     let resolveSizes: ReturnType<typeof prepareClaudeImageSizes> | undefined;
     // Keep only the counters and image references needed when the response ends.
     const measure = (bytes: number | null, json: Json | null) => {
-      if (turnKey && !imageRequest) history = toolHistory(json?.input);
+      if (turnKey && !imageRequest) { history = toolHistory(json?.input); streaming = json?.stream === true; }
       decodedBytes = bytes;
       if (bytes === null) return;
       try {
@@ -616,6 +619,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     };
     const initialFence = activeFence();
     if (initialFence && !initialFence.calls) {
+      if (setupTrace) setupTrace.proof = "no-proof";
       req.resume();
       stop(false);
       return;
@@ -718,7 +722,11 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
       // if another request changed the fence while this body was being read.
       const prior = activeFence();
       if (prior) {
-        if (!provesProgress(prior, history)) { stop(false); return; }
+        if (!provesProgress(prior, history)) {
+          if (setupTrace) setupTrace.proof = "unmatched";
+          stop(false);
+          return;
+        }
         continuing = true;
         fence = { until: performance.now() + 300_000 };
         interrupted.set(turnKey!, fence);
@@ -788,8 +796,15 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
         if (usage && status >= 200 && status < 300) res.once("finish", () => recordUsage(usage, root));
         // Experiments only (--dump-requests): the response too, for its usage and what Anthropic changed.
         const captured: Buffer[] = [];
-        const events = !imageRequest && turnKey && status === 200 && /^text\/event-stream\b/i.test(String(headers["content-type"])) &&
-          (!headers["content-encoding"] || headers["content-encoding"] === "identity") ? responseEvents(history, rememberInterruption) : null;
+        const mime = String(headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
+        const declared = mime === "text/event-stream";
+        const plain = !headers["content-encoding"] || headers["content-encoding"] === "identity";
+        if (setupTrace && !imageRequest) {
+          setupTrace.media = ["text/event-stream","application/json","text/plain","application/octet-stream",""].includes(mime) ? mime || "missing" : "other";
+          setupTrace.proof = !plain ? "encoded" : streaming ? "pending" : "not-streaming";
+        }
+        const events = !imageRequest && turnKey && status === 200 && plain && (declared || streaming)
+          ? responseEvents(history, rememberInterruption, setupTrace, !declared) : null;
         stream.on("data", (chunk: Buffer) => {
           events?.push(chunk);
           responseBytes += chunk.length;
@@ -797,7 +812,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
         });
         stream.pipe(res);
         stream.on("end", () => {
-          if (events?.interrupted()) {
+          if (events?.interrupted() && (declared || events.started())) {
             rememberInterruption();
             finish("cam_missing_completion");
             return;

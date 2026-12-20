@@ -466,14 +466,15 @@ for (const failure of ["lost", "eof", "down", "disabled"]) test("Codex replay gu
   assert.equal(rows.at(-1).sameWireBody, true);
 });
 
-test("guard allows only one verified continuation after terminal SSE and an abrupt close", async t => {
+for (const explicit of [true,false]) test("single-use continuation after abrupt SSE close, declared="+explicit, async t => {
   let accepted = 0;
   const call = { type:"function_call", call_id:"fresh", name:"update_plan", arguments:"{}" };
   const result = {type:"function_call_output",call_id:"fresh",output:"done"};
   const { port } = await fixture(t, async (req, res) => {
     await buffer(req);
     accepted++;
-    res.writeHead(200, {"content-type":"text/event-stream"});
+    res.writeHead(200, explicit ? {"content-type":"text/event-stream"} : {});
+    if (!explicit) res.write('data: {"type":"response.created","response":{"id":"resp_test"}}\n\n');
     const response = {id:"resp_test", status:"completed", output:accepted===1?[call]:[]};
     res.write("data: "+JSON.stringify({type:"response.completed",response})+"\n\n");
     if (accepted === 1) setTimeout(()=>res.destroy(), 60);

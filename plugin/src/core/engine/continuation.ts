@@ -34,28 +34,55 @@ export function provesProgress(fence: Fence, history: ReturnType<typeof toolHist
 
 // Codex can stop reading as soon as a complete SSE event arrives. HTTP close alone
 // cannot prove success. Bound individual events even for large streamed payloads.
-export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: (calls: Calls) => void) {
+export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: (calls: Calls) => void, trace?: {proof?: string}, requireStart = false) {
   let completed = false;
   let name = "", data = "", line = "";
   let overflow = false;
   const limit = 256 * 1024;
+  let started: string | undefined;
+  let conflict = false;
+  const items: Calls = new Map();
+  function collect(calls: Calls, item: Item) {
+    if (item?.type !== "function_call" && item?.type !== "custom_tool_call") return;
+    const id = item.call_id;
+    if (!valid(id) || history?.seen.has(id) || calls.has(id) || calls.size >= 32 ||
+        (item.status != null && item.status !== "completed")) { conflict = true; return; }
+    calls.set(id, item.type);
+  }
   function dispatch() {
-    if (overflow || completed || !data || (name && name !== "response.completed")) return;
+    if (completed || (name && !["response.created","response.output_item.done","response.completed"].includes(name))) return;
+    if (overflow) { conflict = true; return; }
+    if (!data) return;
     let e;
-    try { e = JSON.parse(data); } catch { return; }
+    try { e = JSON.parse(data); } catch { conflict = true; return; }
+    if (name && name !== e?.type) { conflict = true; return; }
     const response = e?.response;
-    if (e?.type !== "response.completed" || !valid(response?.id) || response.status !== "completed" || response.error != null) return;
-    completed = true;
-    if (!history || !Array.isArray(response.output)) return;
-    const calls: Calls = new Map();
-    for (const item of response.output as Item[]) {
-      if (item?.type !== "function_call" && item?.type !== "custom_tool_call") continue;
-      const id = item.call_id;
-      if (!valid(id) || history.seen.has(id) || calls.has(id) || calls.size >= 32 ||
-          (item.status != null && item.status !== "completed")) return;
-      calls.set(id, item.type);
+    if (e?.type === "response.created") {
+      if (started || !valid(response?.id)) conflict = true;
+      else started = response.id;
+      return;
     }
-    if (calls.size) onTool(calls);
+    if (e?.type === "response.output_item.done") {
+      if (!started || (e.response_id != null && e.response_id !== started)) conflict = true;
+      else collect(items, e.item);
+      return;
+    }
+    if (["response.failed","response.incomplete","error"].includes(e?.type)) conflict = true;
+    if (e?.type !== "response.completed") return;
+    if (trace) trace.proof = "invalid-terminal";
+    if ((requireStart && !started) || !valid(response?.id) || response.status !== "completed" || response.error != null ||
+        (started && started !== response.id)) return;
+    completed = true;
+    const calls: Calls = new Map();
+    if (Array.isArray(response.output)) for (const item of response.output) collect(calls,item);
+    else if (response.output != null) conflict = true;
+    // Streamed calls need a matching response.created and response.completed.
+    // An explicit terminal list of calls must agree with the streamed list.
+    if (items.size && calls.size && (calls.size !== items.size ||
+        [...items].some(([id,type])=>calls.get(id)!==type))) conflict = true;
+    if (trace) trace.proof = !history ? "history" : conflict ? "conflict" :
+      calls.size ? "terminal" : items.size ? "streamed" : "no-call";
+    if (history && !conflict && (calls.size || items.size)) onTool(calls.size ? calls : items);
   }
   return {
     push(chunk: Buffer) {
@@ -78,6 +105,7 @@ export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: 
         start = end + 1;
       }
     },
+    started: () => !!started,
     interrupted: () => !completed,
   };
 }

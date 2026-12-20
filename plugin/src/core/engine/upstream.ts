@@ -101,7 +101,7 @@ export function connectWebSocket(target: Target, signal: AbortSignal) {
 const policy = new AdaptiveUpload();
 export type SetupTrace = {
   limit?: number; sentBytes?: number; writeMs?: number; protocol?: "http/1.1" | "h2";
-  choice?: "normal" | "size" | "cooldown" | "image"; attempts: number; stage: "connect" | "dispatch" | "headers" | "refused"; lastFailure?: string; budget?: number; phase?: string; failedAt?: string; proxy?: boolean };
+  media?: string; proof?: string; choice?: "normal" | "size" | "cooldown" | "image"; attempts: number; stage: "connect" | "dispatch" | "headers" | "refused"; lastFailure?: string; budget?: number; phase?: string; failedAt?: string; proxy?: boolean };
 
 export function sendUpstream(target: Target, out: Outgoing, signal: AbortSignal, trace?: SetupTrace): Promise<Answer> {
   const key = keyOf(target);

@@ -24,3 +24,36 @@ test("require a framed, completed response with matching fresh tool output",()=>
     assert.ok(!scan(text).fence.calls);
   }
 });
+
+const event = (type:string, fields:object) => "data: "+JSON.stringify({type,...fields})+"\n\n";
+const start = event("response.created",{response:{id:"r"}});
+const item = event("response.output_item.done",{item:call});
+const end = event("response.completed",{response:{id:"r",status:"completed",output:[]}});
+function fromStream(text:string) {
+  const fence:Fence={until:1};
+  const events=responseEvents(toolHistory([]),calls=>fence.calls=calls,{},true);
+  for (const byte of Buffer.from(text)) events.push(Buffer.from([byte]));
+  return fence;
+}
+test("missing MIME: correlate split call events to a terminal response",()=>{
+  assert.ok(provesProgress(fromStream(start+item+end),toolHistory([call,result])));
+  for(const text of [item+end,start+item,start+item+end.trimEnd(),start+item+end.replace('"r"','"other"'),
+    start+item+event("response.failed",{})+end,start+item+item+end,
+    start+item+event("response.completed",{response:{id:"r",status:"completed",output:[{...call,call_id:"other"}]}})]){
+    assert.ok(!fromStream(text).calls);
+  }
+});
+test("parallel tool results must each appear once, even with a truncated history",()=>{
+  const other={type:"function_call",call_id:"other"};
+  const out={type:"function_call_output",call_id:"other",output:[]};
+  const proof=fromStream(start+item+event("response.output_item.done",{item:other})+end);
+  assert.ok(provesProgress(proof,toolHistory([call,other,out,result])));
+  for(const input of [[call,result],[other,out,result],[call,other,out,result,result],[call,other,out,{...result,output:null}]]) {
+    assert.ok(!provesProgress(proof,toolHistory(input)));
+  }
+});
+test("oversized terminal or tool event never grants a continuation",()=>{
+  const huge=event("response.output_item.done",{item:{...call,input:"x".repeat(300000)}});
+  assert.ok(!scan(start+item+huge+end).fence.calls);
+  assert.ok(!scan(start+item+end.replace('"completed"', '"completed","extra":"'+"x".repeat(300000)+'"')).fence.calls);
+});
