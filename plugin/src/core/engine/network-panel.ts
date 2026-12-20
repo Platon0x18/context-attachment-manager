@@ -38,8 +38,11 @@ export function networkPanel(root: string) {
       } catch { /* optional */ }
       const table = recent.map(r=>{
         const t = r.trace;
+        const speed = t.writeMs && t.sentBytes ? (t.sentBytes*1000/1048576/t.writeMs).toFixed(2) : "—";
+        const choice = t.choice==="size" ? "размер" : t.choice==="cooldown" ? "пауза H2" : "";
         const where = t.failedAt ?? t.phase ?? "—";
         return `<tr><td>${new Date(r.time).toISOString().slice(11,19)}</td><td>${t.proxy ? "Прокси" : "Прямой"}</td>
+          <td>${t.protocol ?? "—"} ${choice}</td><td>${t.sentBytes ? (t.sentBytes/1048576).toFixed(2) : "—"}</td><td>${speed}</td>
           <td>${where} ${t.lastFailure ?? ""}</td><td>${t.attempts}</td><td>${r.duration ?? Date.now()-r.time}</td>
           <td>${r.status || "—"}</td><td>${r.result ?? (t.stage==="connect"?"Подключение":"В работе")}</td></tr>`;
       }).join("");
@@ -52,8 +55,8 @@ export function networkPanel(root: string) {
       <h1>CAM · Сеть и восстановление</h1><p>Последняя задача &nbsp; <b>${progress}</b> &nbsp; · &nbsp; Ожидание связи до ${budget/1000} с</p>
       <p>${issues>=2?"<strong>Нестабильная связь или прерывания</strong> · ":""}Событий с ошибками или повторами среди последних ${Math.min(10,recent.length)} запросов — ${issues}</p>
       <p>Каждая строка — обращение Codex к CAM. Этап показывает последнее место сбоя или текущую фазу связи с сервером. Прямой маршрут означает отсутствие HTTP-прокси в CAM. VPN при этом может работать.</p>
-      <div><table><thead><tr><th>UTC</th><th>Маршрут</th><th>Этап</th><th>Попыток</th><th>мс</th><th>HTTP сервера</th><th>Результат</th></tr></thead><tbody>${table}</tbody></table></div>
-      <p>DNS · поиск адреса &nbsp; TCP · соединение &nbsp; CONNECT · туннель прокси &nbsp; TLS · защищённый канал &nbsp; request · отправка или ожидание заголовков &nbsp; stream · ответ</p></html>`;
+      <div><table><thead><tr><th>UTC</th><th>Маршрут</th><th>Протокол</th><th>МиБ</th><th>МиБ/с</th><th>Этап</th><th>Попыток</th><th>мс</th><th>HTTP сервера</th><th>Результат</th></tr></thead><tbody>${table}</tbody></table></div>
+      <p>Скорость измеряется до окончания локальной записи тела запроса. Подтверждение доставки учитывается отдельно.</p><p>DNS · поиск адреса &nbsp; TCP · соединение &nbsp; CONNECT · туннель прокси &nbsp; TLS · защищённый канал &nbsp; request · отправка или ожидание заголовков &nbsp; stream · ответ</p></html>`;
     },
   };
 }

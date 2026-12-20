@@ -26,6 +26,7 @@ type Seen = { sessions: number; pings: number; streams: Array<{ headers: http2.I
 async function fixture(t: TestContext, handler: (stream: http2.ServerHttp2Stream, headers: http2.IncomingHttpHeaders, seen: Seen) => void, env: Record<string, string> = {}) {
   const root = mkdtempSync(join(tmpdir(), "cam-h2-"));
   if (env.TEST_GUARD) writeFileSync(join(root,"codex-stop-replay"),"");
+  if (env.TEST_H1_PORT) writeFileSync(join(root,"adaptive-upload-mib"),"1");
   const seen: Seen = { sessions: 0, pings: 0, streams: [] };
   const upstream = http2.createServer();
   upstream.on("session", (session) => { seen.sessions++; session.on("ping", () => { seen.pings++; }); session.on("error", () => {}); });
@@ -190,4 +191,35 @@ for(const status of [403,429,502]) test("HTTP status from provider stays "+statu
   assert.equal(reply.status,status);
   assert.equal(reply.body.toString(),"provider");
   assert.equal(seen.streams.length,1);
+});
+
+test("adaptive upload avoids the warm H2 session for large bodies and after two resets", async t => {
+  const received: number[] = [];
+  const h1 = http.createServer(async (req,res) => {
+    let bytes=0;
+    for await (const chunk of req) bytes+=chunk.length;
+    received.push(bytes);
+    res.end("h1");
+  });
+  await new Promise<void>(resolve => h1.listen(0,"127.0.0.1",resolve));
+  t.after(()=>{ h1.closeAllConnections(); h1.close(); });
+  const {port,seen,root}=await fixture(t,(stream,_,state)=>{
+    if (state.streams.length > 2) return stream.close(http2.constants.NGHTTP2_ENHANCE_YOUR_CALM);
+    stream.respond({":status":200}); stream.end("h2");
+  },{TEST_GUARD:"1",TEST_H1_PORT:String((h1.address() as {port:number}).port)});
+  const small='{"input":[]}';
+  const large=JSON.stringify({input:[],payload:"x".repeat(1024*1024)});
+  assert.equal((await post(port,small)).body.toString(),"h2");
+  assert.equal((await post(port,large)).body.toString(),"h1");
+  assert.equal((await post(port,small)).body.toString(),"h2");
+  assert.equal((await post(port,small)).status,400);
+  assert.equal((await post(port,small)).status,400);
+  assert.deepEqual(received,[large.length]);
+  assert.equal((await post(port,small)).body.toString(),"h1");
+  assert.deepEqual(received,[large.length,small.length]);
+  assert.equal(seen.streams.length,4);
+  const logs=logLines(root).filter(r=>r.transport==="http");
+  assert.deepEqual(logs.map(r=>r.setupTrace.choice),["normal","size","normal","normal","normal","cooldown"]);
+  assert.equal(logs[1].setupTrace.sentBytes,large.length);
+  assert.ok(logs[1].setupTrace.writeMs>0);
 });

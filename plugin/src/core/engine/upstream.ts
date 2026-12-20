@@ -18,6 +18,7 @@ import http2 from "node:http2";
 import type net from "node:net";
 import { PassThrough, type Readable } from "node:stream";
 import type tls from "node:tls";
+import { AdaptiveUpload } from "./adaptive.ts";
 import { connectUpstream, HOP_BY_HOP } from "./transport.ts";
 
 export type Via = { host: string; port: number } | null;
@@ -97,18 +98,38 @@ export function connectWebSocket(target: Target, signal: AbortSignal) {
 }
 
 // Per-request counters only. Never retain an Error, body, host or headers here.
-export type SetupTrace = { attempts: number; stage: "connect" | "dispatch" | "headers" | "refused"; lastFailure?: string; budget?: number; phase?: string; failedAt?: string; proxy?: boolean };
+const policy = new AdaptiveUpload();
+export type SetupTrace = {
+  limit?: number; sentBytes?: number; writeMs?: number; protocol?: "http/1.1" | "h2";
+  choice?: "normal" | "size" | "cooldown"; attempts: number; stage: "connect" | "dispatch" | "headers" | "refused"; lastFailure?: string; budget?: number; phase?: string; failedAt?: string; proxy?: boolean };
 
 export function sendUpstream(target: Target, out: Outgoing, signal: AbortSignal, trace?: SetupTrace): Promise<Answer> {
+  const key = keyOf(target);
+  if (trace) {
+    trace.sentBytes = out.body?.length ?? 0;
+    if (trace.limit && target.secure && H2_ENABLED) trace.choice = policy.choose(key, trace.sentBytes, trace.limit);
+  }
+  const failure = () => {
+    if (!trace?.limit || signal.aborted || trace.protocol !== "h2") return;
+    if (policy.reset(key)) {
+      // Drain shared sessions without cancelling any other turn.
+      for (const pooled of pools.get(key) ?? []) {
+        pooled.closing = true;
+        if (!pooled.active && !pooled.session.destroyed) pooled.session.close();
+      }
+    }
+  };
   return withRetry(signal, async (retries, timeout) => {
-    if (trace) { trace.attempts++; trace.stage = "connect"; trace.proxy = !!target.via; }
+    if (trace) { trace.writeMs = undefined; trace.protocol = undefined; trace.attempts++; trace.stage = "connect"; trace.proxy = !!target.via; }
     try {
       const answer = await sendOnce(target, out, signal, retries === 0, timeout, trace);
       if (trace) { trace.stage = "headers"; trace.phase = "stream"; }
+      if (trace?.limit && answer.proto === "h2") answer.body.once("error", failure);
       return { ...answer, retries };
     } catch (error) {
       if (trace) {
         const code = (error as NodeJS.ErrnoException)?.code ?? "";
+        if (!(error as Retryable)?.retryable) failure();
         if ((error as Retryable)?.retryable && trace.stage !== "connect") trace.stage = "refused";
         trace.failedAt = trace.phase;
         const reset = (error as { reset?: string })?.reset;
@@ -127,12 +148,12 @@ async function sendOnce(target: Target, out: Outgoing, signal: AbortSignal, reus
   const now = Date.now();
   const h1Until = http1Until.get(key) ?? 0;
   if (h1Until > 0 && h1Until <= now) http1Until.delete(key);
-  const h2 = H2_ENABLED && target.secure && h1Until <= now;
+  const h2 = H2_ENABLED && target.secure && h1Until <= now && trace?.choice !== "size" && trace?.choice !== "cooldown";
   if (h2 && reuse) {
     const pooled = pick(key);
     if (pooled) {
       if (trace) { trace.stage = "dispatch"; trace.phase = "request"; }
-      return onHttp2(pooled, target, out, signal, true, 0);
+      return onHttp2(pooled, target, out, signal, true, 0, trace);
     }
   }
   const started = Date.now();
@@ -140,7 +161,7 @@ async function sendOnce(target: Target, out: Outgoing, signal: AbortSignal, reus
   if (signal.aborted) { socket.destroy(); signal.throwIfAborted(); }
   if (trace) { trace.stage = "dispatch"; trace.phase = "request"; }
   const connectMs = Date.now() - started;
-  if (h2 && (socket as tls.TLSSocket).alpnProtocol === "h2") return onHttp2(adopt(key, target, socket), target, out, signal, false, connectMs);
+  if (h2 && (socket as tls.TLSSocket).alpnProtocol === "h2") return onHttp2(adopt(key, target, socket), target, out, signal, false, connectMs, trace);
   if (h2) {
     if (http1Until.size >= 64) {
       const cutoff = Date.now();
@@ -149,7 +170,7 @@ async function sendOnce(target: Target, out: Outgoing, signal: AbortSignal, reus
     }
     http1Until.set(key, Date.now() + 10 * 60_000);
   }
-  return onHttp1(socket, target, out, signal, connectMs);
+  return onHttp1(socket, target, out, signal, connectMs, trace);
 }
 
 const usable = (pooled: Pooled) => !pooled.closing && !pooled.session.closed && !pooled.session.destroyed;
@@ -203,7 +224,8 @@ function adopt(key: string, target: Target, socket: net.Socket): Pooled {
   return pooled;
 }
 
-function onHttp2(pooled: Pooled, target: Target, out: Outgoing, signal: AbortSignal, reused: boolean, connectMs: number): Promise<Omit<Answer, "retries">> {
+function onHttp2(pooled: Pooled, target: Target, out: Outgoing, signal: AbortSignal, reused: boolean, connectMs: number, trace?: SetupTrace): Promise<Omit<Answer, "retries">> {
+  if (trace) trace.protocol = "h2";
   const headers: http2.OutgoingHttpHeaders = { ":method": out.method, ":path": out.path, ":scheme": "https", ":authority": String(out.headers.host ?? authorityOf(target)) };
   for (const [name, value] of Object.entries(out.headers)) if (!HOP_BY_HOP.has(name) && !NOT_IN_H2.has(name)) headers[name] = value;
   let stream: http2.ClientHttp2Stream;
@@ -267,11 +289,23 @@ function onHttp2(pooled: Pooled, target: Target, out: Outgoing, signal: AbortSig
     };
     stream.once("error", failed);
     stream.once("close", () => failed(new Error(`upstream closed the request (HTTP/2 code ${stream.rstCode ?? "none"})`)));
-    if (out.body?.length) stream.end(out.body);
+    if (out.body?.length) {
+      trackWrite(stream,trace);
+      stream.end(out.body);
+    }
   });
 }
 
-function onHttp1(socket: net.Socket, target: Target, out: Outgoing, signal: AbortSignal, connectMs: number): Promise<Omit<Answer, "retries">> {
+// Local write completion only. This is not an acknowledgement from the provider.
+function trackWrite(writer: http.ClientRequest | http2.ClientHttp2Stream, trace?: SetupTrace) {
+  if (!trace?.sentBytes) return;
+  const start = performance.now(), attempt = trace.attempts;
+  writer.once("finish", () => {
+    if (trace.attempts === attempt) trace.writeMs = Math.max(1, Math.round(performance.now()-start));
+  });
+}
+
+function onHttp1(socket: net.Socket, target: Target, out: Outgoing, signal: AbortSignal, connectMs: number, trace?: SetupTrace): Promise<Omit<Answer, "retries">> {
   return new Promise((resolve, reject) => {
     // No `agent` option: with agent:false Node ignores createConnection and dials the host directly.
     const outbound = http.request({ host: target.host, method: out.method, path: out.path, headers: out.headers, createConnection: () => socket }, (answer) => {
@@ -284,6 +318,8 @@ function onHttp1(socket: net.Socket, target: Target, out: Outgoing, signal: Abor
     const cancel = () => outbound.destroy();
     signal.addEventListener("abort", cancel, { once: true });
     outbound.once("close", () => signal.removeEventListener("abort", cancel));
+    if (trace) trace.protocol = "http/1.1";
+    trackWrite(outbound, trace);
     outbound.end(out.body ?? undefined);
   });
 }

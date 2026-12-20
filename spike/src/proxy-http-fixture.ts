@@ -17,11 +17,12 @@ tls.connect = ((_options: unknown, callback: () => void) => {
     queueMicrotask(() => pending.destroy(Object.assign(new Error("setup reset"), { code: "ECONNRESET" })));
     return pending;
   }
-  const socket = net.connect(upstreamPort, "127.0.0.1", () => {
+  const h1 = process.env.TEST_H1_PORT && !(_options as { ALPNProtocols: string[] }).ALPNProtocols.includes("h2");
+  const socket = net.connect(h1 ? Number(process.env.TEST_H1_PORT) : upstreamPort, "127.0.0.1", () => {
     const delay = Number(process.env.CAM_TEST_CONNECT_DELAY ?? 0);
     if (delay) setTimeout(callback, delay).unref(); else callback();
   });
-  if (process.env.CAM_TEST_UPSTREAM_H2 === "1") Object.assign(socket, { alpnProtocol: "h2" });
+  if (!h1 && process.env.CAM_TEST_UPSTREAM_H2 === "1") Object.assign(socket, { alpnProtocol: "h2" });
   return socket;
 }) as typeof tls.connect;
 const scriptUrl = new URL("../../plugin/src/proxy.ts", import.meta.url);

@@ -48,6 +48,7 @@ import { REMEMBERED, type SentPrefix } from "./adapters/protocols/anthropic-mess
 import { readThinkingRecord, recordSent, writeThinkingRecord, type ThinkingRecord } from "./adapters/protocols/anthropic-messages/thinking.ts";
 import { decodeBodyAsync, encodeBodyAsync, HOP_BY_HOP, log, outboundProxy, ownRequest, parseBodyAsync, readSystemProxyAsync, redactImages, type ParsedBody } from "./core/engine/transport.ts";
 import { connectWebSocket, sendUpstream, type SetupTrace } from "./core/engine/upstream.ts";
+import { uploadLimit } from "./core/engine/adaptive.ts";
 import { networkPanel } from "./core/engine/network-panel.ts";
 import { BodyTooLarge, readManagedBody, requestLimit } from "./core/engine/request-body.ts";
 import { isEntryPoint } from "./core/entry.ts";
@@ -242,6 +243,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
   // error before response headers, unlike a lost WebSocket connection.
   const stopReplay = existsSync(join(root, "codex-stop-replay"));
   const network = networkPanel(root);
+  const limitBytesH1 = stopReplay ? uploadLimit(root) : 0;
   const interrupted = new LruCache<number>(256);
   // Compare consecutive wire bodies only within a turn. No digest or key in logs.
   const compareKey = stopReplay ? randomBytes(32) : null;
@@ -576,7 +578,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     let responseBytes = 0;
     let status = 0;
     let finished = false;
-    const setupTrace: SetupTrace | undefined = guarded ? { attempts: 0, stage: "connect", budget: network.budget } : undefined;
+    const setupTrace: SetupTrace | undefined = guarded ? { attempts: 0, stage: "connect", budget: network.budget, limit: limitBytesH1 } : undefined;
     if (setupTrace) network.start(id, setupTrace);
     let extra: Json = setupTrace ? { setupTrace } : {};
     const dumpName = (suffix: string) => join(dumpDir!, `${new Date(started).toISOString().replaceAll(":", "-")}-${id}${suffix}`);
