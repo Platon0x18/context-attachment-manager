@@ -39,7 +39,7 @@ export function networkPanel(root: string) {
       const table = recent.map(r=>{
         const t = r.trace;
         const speed = t.writeMs && t.sentBytes ? (t.sentBytes*1000/1048576/t.writeMs).toFixed(2) : "—";
-        const choice = t.choice==="size" ? "размер" : t.choice==="cooldown" ? "пауза H2" : "";
+        const choice = t.choice==="image" ? "изображение" : t.choice==="size" ? "размер" : t.choice==="cooldown" ? "пауза H2" : "";
         const where = t.failedAt ?? t.phase ?? "—";
         return `<tr><td>${new Date(r.time).toISOString().slice(11,19)}</td><td>${t.proxy ? "Прокси" : "Прямой"}</td>
           <td>${t.protocol ?? "—"} ${choice}</td><td>${t.sentBytes ? (t.sentBytes/1048576).toFixed(2) : "—"}</td><td>${speed}</td>

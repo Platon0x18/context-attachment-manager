@@ -101,13 +101,13 @@ export function connectWebSocket(target: Target, signal: AbortSignal) {
 const policy = new AdaptiveUpload();
 export type SetupTrace = {
   limit?: number; sentBytes?: number; writeMs?: number; protocol?: "http/1.1" | "h2";
-  choice?: "normal" | "size" | "cooldown"; attempts: number; stage: "connect" | "dispatch" | "headers" | "refused"; lastFailure?: string; budget?: number; phase?: string; failedAt?: string; proxy?: boolean };
+  choice?: "normal" | "size" | "cooldown" | "image"; attempts: number; stage: "connect" | "dispatch" | "headers" | "refused"; lastFailure?: string; budget?: number; phase?: string; failedAt?: string; proxy?: boolean };
 
 export function sendUpstream(target: Target, out: Outgoing, signal: AbortSignal, trace?: SetupTrace): Promise<Answer> {
   const key = keyOf(target);
   if (trace) {
     trace.sentBytes = out.body?.length ?? 0;
-    if (trace.limit && target.secure && H2_ENABLED) trace.choice = policy.choose(key, trace.sentBytes, trace.limit);
+    if (trace.choice !== "image" && trace.limit && target.secure && H2_ENABLED) trace.choice = policy.choose(key, trace.sentBytes, trace.limit);
   }
   const failure = () => {
     if (!trace?.limit || signal.aborted || trace.protocol !== "h2") return;
@@ -148,7 +148,7 @@ async function sendOnce(target: Target, out: Outgoing, signal: AbortSignal, reus
   const now = Date.now();
   const h1Until = http1Until.get(key) ?? 0;
   if (h1Until > 0 && h1Until <= now) http1Until.delete(key);
-  const h2 = H2_ENABLED && target.secure && h1Until <= now && trace?.choice !== "size" && trace?.choice !== "cooldown";
+  const h2 = H2_ENABLED && target.secure && h1Until <= now && (!trace?.choice || trace.choice === "normal");
   if (h2 && reuse) {
     const pooled = pick(key);
     if (pooled) {
@@ -237,6 +237,7 @@ function onHttp2(pooled: Pooled, target: Target, out: Outgoing, signal: AbortSig
     if (!pooled.active) pooled.session.close();
     return Promise.reject(retryable(error));
   }
+  if (!pooled.active) pooled.heard = Date.now(); // Exclude time spent idle.
   pooled.active++;
   const cancel = () => { if (!stream.closed) stream.close(NGHTTP2_CANCEL); };
   signal.addEventListener("abort", cancel, { once: true });
@@ -265,7 +266,7 @@ function onHttp2(pooled: Pooled, target: Target, out: Outgoing, signal: AbortSig
       body.on("error", () => {});
       let bytes = 0;
       let endedWithState = false;
-      stream.on("data", (chunk: Buffer) => { bytes += chunk.length; });
+      stream.on("data", (chunk: Buffer) => { pooled.heard = Date.now(); bytes += chunk.length; });
       stream.once("end", () => { endedWithState = Object.keys(stream.state ?? {}).length > 0; });
       stream.pipe(body, { end: false });
       const status = Number(received[HTTP2_HEADER_STATUS]);

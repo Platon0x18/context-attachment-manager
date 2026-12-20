@@ -543,7 +543,9 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     const upstream = route.host;
     const platform = route.platform ?? (upstream === CLAUDE_HOST ? "claude" : "codex");
     const identity = requestIdentity(req.headers);
-    const guarded = stopReplay && platform === "codex" && req.method === "POST" && /\/responses$/.test(path);
+    // Small image prompts can have very large replies. Isolate both directions.
+    const imageRequest = limitBytesH1 > 0 && /\/images\/(generations|edits)$/.test(path);
+    const guarded = stopReplay && platform === "codex" && req.method === "POST" && (imageRequest || /\/responses$/.test(path));
     const turnKey = guarded && typeof identity.threadId === "string" && identity.threadId && typeof identity.turnId === "string" && identity.turnId
       ? JSON.stringify([route.host, route.port, route.url.split("?")[0], identity.threadId, identity.turnId]) : null;
     const rememberInterruption = () => {
@@ -578,7 +580,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     let responseBytes = 0;
     let status = 0;
     let finished = false;
-    const setupTrace: SetupTrace | undefined = guarded ? { attempts: 0, stage: "connect", budget: network.budget, limit: limitBytesH1 } : undefined;
+    const setupTrace: SetupTrace | undefined = guarded ? { attempts: 0, stage: "connect", budget: network.budget, choice: imageRequest ? "image" : undefined, limit: limitBytesH1 } : undefined;
     if (setupTrace) network.start(id, setupTrace);
     let extra: Json = setupTrace ? { setupTrace } : {};
     const dumpName = (suffix: string) => join(dumpDir!, `${new Date(started).toISOString().replaceAll(":", "-")}-${id}${suffix}`);
@@ -791,7 +793,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
         if (usage && status >= 200 && status < 300) res.once("finish", () => recordUsage(usage, root));
         // Experiments only (--dump-requests): the response too, for its usage and what Anthropic changed.
         const captured: Buffer[] = [];
-        const events = turnKey && status === 200 && /^text\/event-stream\b/i.test(String(headers["content-type"])) &&
+        const events = !imageRequest && turnKey && status === 200 && /^text\/event-stream\b/i.test(String(headers["content-type"])) &&
           (!headers["content-encoding"] || headers["content-encoding"] === "identity") ? responseEvents() : null;
         stream.on("data", (chunk: Buffer) => {
           events?.push(chunk);

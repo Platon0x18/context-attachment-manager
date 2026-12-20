@@ -223,3 +223,51 @@ test("adaptive upload avoids the warm H2 session for large bodies and after two 
   assert.equal(logs[1].setupTrace.sentBytes,large.length);
   assert.ok(logs[1].setupTrace.writeMs>0);
 });
+
+const slow = { CAM_H2_PING_MS: "450", CAM_H2_SILENT_MS: "230" };
+
+test("H2 watchdog counts incoming body chunks even without ping replies", async t => {
+  const { port } = await fixture(t, stream => {
+    stream.respond({ ":status": 200 });
+    let left = 16;
+    const timer = setInterval(() => {
+      if (--left) stream.write("x");
+      else stream.end("x");
+    }, 50);
+    stream.once("close", () => clearInterval(timer));
+  }, slow);
+  assert.equal((await bounded(post(port, "{}"), "body stalled")).body.length, 16);
+});
+
+test("H2 watchdog still closes a silent connection", async t => {
+  const { port } = await fixture(t, stream => {
+    stream.respond({ ":status": 200 });
+    stream.write("x");
+  }, slow);
+  await assert.rejects(bounded(post(port, "{}"), "watchdog missed silence"), /aborted|reset/i);
+});
+
+test("image POST uses dedicated H1 and blocks a repeat after partial delivery", async t => {
+  let accepted = 0;
+  const h1 = http.createServer(async (req, res) => {
+    for await (const _ of req) { /* accept the entire POST */ }
+    if (++accepted === 1) return res.end("ok");
+    res.writeHead(200, { "content-length": "100" });
+    res.write("partial");
+    setTimeout(() => res.destroy(), 50);
+  });
+  await new Promise<void>(resolve => h1.listen(0, "127.0.0.1", resolve));
+  t.after(() => { h1.closeAllConnections(); h1.close(); });
+  const {port, seen} = await fixture(t, stream => stream.end("unexpected"), {
+    TEST_GUARD: "1", TEST_H1_PORT: String((h1.address() as {port:number}).port),
+  });
+  const send = (turn: string) => fetch("http://127.0.0.1:" + port + "/backend-api/codex/images/generations", {
+    method: "POST", body: "{}", headers: {"content-type":"application/json",
+      "x-codex-turn-metadata": JSON.stringify({thread_id:"11111111-1111-4111-8111-111111111111",turn_id:turn})}
+  });
+  assert.equal(await (await send("one")).text(), "ok");
+  await assert.rejects((await send("two")).text());
+  assert.equal((await send("two")).status, 400);
+  assert.equal(accepted, 2);
+  assert.equal(seen.streams.length, 0);
+});

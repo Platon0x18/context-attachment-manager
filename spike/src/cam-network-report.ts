@@ -28,7 +28,7 @@ for (const file of files) for (const line of readFileSync(join(dir,file),"utf8")
     lastFailure: allowed(t.lastFailure, ["H2_INTERNAL_ERROR","H2_PROTOCOL_ERROR","H2_ENHANCE_YOUR_CALM","ENOTFOUND","CERT_HAS_EXPIRED","ERR_TLS_CERT_ALTNAME_INVALID","EAI_AGAIN","ECONNRESET","ECONNREFUSED","ETIMEDOUT","EHOSTUNREACH","ENETUNREACH","ENETDOWN","EPIPE","other"]),
     result: allowed(r.localError ?? r.error, ["cam_not_delivered","cam_outcome_unknown","cam_missing_completion","cam_stream_interrupted"]),
     sameWireBody: typeof r.sameWireBody === "boolean" ? r.sameWireBody : null,
-    sentBytes: number(t.sentBytes), writeMs: number(t.writeMs), choice: allowed(t.choice,["normal","size","cooldown"]),
+    sentBytes: number(t.sentBytes), writeMs: number(t.writeMs), choice: allowed(t.choice,["normal","size","cooldown","image"]),
     requestBytes: number(r.requestBytes), responseBytes: number(r.responseBytes),
     protocol: allowed(r.proto ?? t.protocol, ["h2","http/1.1"]), reused: typeof r.reused === "boolean" ? r.reused : null,
   });
