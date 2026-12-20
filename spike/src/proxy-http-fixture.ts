@@ -10,7 +10,13 @@ if (!upstreamPort) throw new Error("missing synthetic upstream port");
 // lifecycle; only the TLS handshake is replaced, in this isolated child process.
 // v0.12: CAM_TEST_UPSTREAM_H2=1, the handshake agrees on HTTP/2 (ALPN "h2"), for an HTTP/2 upstream speaking it in
 // the clear; otherwise no protocol is agreed and the engine uses HTTP/1.1, as with a service that offers no HTTP/2.
+let failures = Number(process.env.CAM_TEST_SETUP_FAILURES ?? 0);
 tls.connect = ((_options: unknown, callback: () => void) => {
+  if (failures-- > 0) {
+    const pending = new net.Socket();
+    queueMicrotask(() => pending.destroy(Object.assign(new Error("setup reset"), { code: "ECONNRESET" })));
+    return pending;
+  }
   const socket = net.connect(upstreamPort, "127.0.0.1", () => {
     const delay = Number(process.env.CAM_TEST_CONNECT_DELAY ?? 0);
     if (delay) setTimeout(callback, delay).unref(); else callback();

@@ -45,8 +45,8 @@ import { setPixelCache } from "./core/pixels.ts";
 import { pruneDiskCaches, prunePlatformOrphans } from "./core/disk-cache.ts";
 import { REMEMBERED, type SentPrefix } from "./adapters/protocols/anthropic-messages/cache.ts";
 import { readThinkingRecord, recordSent, writeThinkingRecord, type ThinkingRecord } from "./adapters/protocols/anthropic-messages/thinking.ts";
-import { connectUpstream, decodeBodyAsync, encodeBodyAsync, HOP_BY_HOP, log, outboundProxy, ownRequest, parseBodyAsync, readSystemProxyAsync, redactImages, type ParsedBody } from "./core/engine/transport.ts";
-import { sendUpstream } from "./core/engine/upstream.ts";
+import { decodeBodyAsync, encodeBodyAsync, HOP_BY_HOP, log, outboundProxy, ownRequest, parseBodyAsync, readSystemProxyAsync, redactImages, type ParsedBody } from "./core/engine/transport.ts";
+import { connectWebSocket, sendUpstream } from "./core/engine/upstream.ts";
 import { BodyTooLarge, readManagedBody, requestLimit } from "./core/engine/request-body.ts";
 import { isEntryPoint } from "./core/entry.ts";
 import { LruCache } from "./core/memory.ts";
@@ -940,10 +940,17 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     let down = 0;
     let upstreamStatus: string | null = null;
     upgrading++;
-    connectUpstream(viaOf(route.host), route.host, undefined, route.port, route.protocol !== "http:").then((socket) => {
+    const setup = new AbortController();
+    const abortSetup = () => setup.abort();
+    client.once("close", abortSetup);
+    client.once("end", abortSetup);
+    const detach = () => { client.off("close", abortSetup); client.off("end", abortSetup); };
+    const secure = route.protocol !== "http:";
+    connectWebSocket({ via: viaOf(route.host), host: route.host, port: route.port ?? (secure ? 443 : 80), secure }, setup.signal).then((socket) => {
+      detach();
       upgrading--;
       // The client went away while the upstream connected: its close has passed, nothing would close this one.
-      if (client.destroyed) { socket.destroy(); return; }
+      if (setup.signal.aborted || client.destroyed) { socket.destroy(); client.destroy(); return; }
       const connection: Live = { client, socket, last: Date.now(), closedForSelection: false, activeWhileUnchecked: false, path, identity, managed };
       sockets.add(connection);
       if (identity.threadId) {
@@ -1000,6 +1007,8 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
       });
     }, (error) => {
       upgrading--;
+      detach();
+      if (setup.signal.aborted) { client.destroy(); return; }
       client.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
       log({ at: new Date(started).toISOString(), id, transport: "websocket", path, error: String(error), ...requestIdentity(req.headers) });
     });

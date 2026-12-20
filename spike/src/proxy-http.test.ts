@@ -27,7 +27,7 @@ async function bounded<T>(promise: Promise<T>, message: string, ms = 2000): Prom
   } finally { clearTimeout(timer!); }
 }
 
-async function fixture(t: TestContext, handler: http.RequestListener, connectDelay = 0, engineArgs: string[] = []) {
+async function fixture(t: TestContext, handler: http.RequestListener, connectDelay = 0, engineArgs: string[] = [], failures = 0) {
   const root = mkdtempSync(join(tmpdir(), "cam-http-lifecycle-"));
   const upstream = http.createServer(handler);
   const sockets = new Set<net.Socket>();
@@ -39,7 +39,7 @@ async function fixture(t: TestContext, handler: http.RequestListener, connectDel
   const upstreamPort = (upstream.address() as { port: number }).port;
   const port = await engineTestPort("http");
   const child = spawn(process.execPath, [fileURLToPath(new URL("./proxy-http-fixture.ts", import.meta.url))], {
-    env: { ...process.env, CAM_DATA_DIR: root, CODEX_HOME: root, CODEX_SQLITE_HOME: root, CLAUDE_CONFIG_DIR: root, CAM_TEST_PROXY_PORT: String(port), CAM_TEST_UPSTREAM_PORT: String(upstreamPort), CAM_TEST_CONNECT_DELAY: String(connectDelay), CAM_TEST_ENGINE_ARGS: engineArgs.join(" "), NO_PROXY: "*", no_proxy: "*" },
+    env: { ...process.env, CAM_DATA_DIR: root, CODEX_HOME: root, CODEX_SQLITE_HOME: root, CLAUDE_CONFIG_DIR: root, CAM_TEST_PROXY_PORT: String(port), CAM_TEST_UPSTREAM_PORT: String(upstreamPort), CAM_TEST_SETUP_FAILURES: String(failures), CAM_TEST_CONNECT_DELAY: String(connectDelay), CAM_TEST_ENGINE_ARGS: engineArgs.join(" "), NO_PROXY: "*", no_proxy: "*" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let output = "";
@@ -238,7 +238,7 @@ test("the normal engine refuses conflicting thread identities before a managed u
 
 // Exercise the actual proxy routing, with two fresh TCP upgrades and the
 // selection file shared between the fixture and the engine child process.
-test("managed ChatGPT sockets reapply automatic selection on reconnect and refuse a stale delta before HTTP fallback", async t => {
+for (const failures of [0, 2]) test(`managed ChatGPT sockets after ${failures} setup failures reapply automatic selection on reconnect and refuse a stale delta before HTTP fallback`, async t => {
   type Json = Record<string, any>;
   const path = "/backend-api/codex/responses";
   const posted: Json[] = [], sent: Json[] = [], destinations: string[] = [];
@@ -246,7 +246,7 @@ test("managed ChatGPT sockets reapply automatic selection on reconnect and refus
     const data = Buffer.concat(await Array.fromAsync(req));
     posted.push(JSON.parse(data.toString("utf8")));
     res.writeHead(200, { "content-type": "application/json" }).end("{}");
-  });
+  }, 0, [], failures);
   const user = (text: string) => ({ type: "message", role: "user", content: [{ type: "input_text", text }] });
   const call = (call_id: string) => ({ type: "function_call", name: "read_stage", call_id, arguments: "{}" });
   const result = (call_id: string, bytes: Buffer) => ({ type: "function_call_output", call_id,

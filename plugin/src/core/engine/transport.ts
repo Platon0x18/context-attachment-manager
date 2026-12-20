@@ -88,18 +88,19 @@ export function connectUpstream(via: { host: string; port: number } | null, upst
     const sockets: net.Socket[] = [];
     let done = false;
     const onError = (error: Error) => finish(error);
+    const onClose = () => finish(Object.assign(new Error("upstream closed during setup"), { code: "ECONNRESET" }));
     const onAbort = () => finish(new Error("upstream connection cancelled"));
-    const timer = setTimeout(() => finish(new Error("upstream connection timed out")), timeoutMs);
+    const timer = setTimeout(() => finish(Object.assign(new Error("upstream connection timed out"), { code: "ETIMEDOUT" })), timeoutMs);
     const finish = (error: Error | null, socket?: net.Socket) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
       // Errors after this are the caller's to handle; one listener stays so none can go unhandled in between.
-      for (const each of sockets) { each.off("error", onError); each.on("error", ignore); }
+      for (const each of sockets) { each.off("close", onClose); each.off("error", onError); each.on("error", ignore); }
       if (error) { for (const each of sockets) each.destroy(); fail(error); } else ok(socket!);
     };
-    const track = <T extends net.Socket>(socket: T): T => { sockets.push(socket); socket.on("error", onError); return socket; };
+    const track = <T extends net.Socket>(socket: T): T => { sockets.push(socket); socket.on("error", onError); socket.once("close", onClose); return socket; };
     if (signal?.aborted) { onAbort(); return; }
     signal?.addEventListener("abort", onAbort, { once: true });
     const startTls = (socket?: net.Socket) => {

@@ -6,12 +6,13 @@
 // Reusing a connection also saves the TLS handshake every request used to pay (~0.3 s through that proxy).
 // Over a new HTTP/1.1 connection, as before, when the service answers the HTTP/2 offer with HTTP/1.1, for plain-HTTP
 // routes, and with CAM_UPSTREAM_H2=0. A request that certainly never reached the service (no connection could be
-// made, or the service refused the stream) is tried once more; any other failure goes back to the client, which has
+// made, or the service refused the stream) can be retried within a short budget; any other failure goes back to the client, which has
 // its own retries.
 // Input: where to send (host, port, TLS or not, outbound proxy) and the request (method, path, headers, whole body).
 // Output: the answer's status, headers and body stream, and how it went (protocol, connection reused, setup time,
 // retries).
 
+import { setTimeout as sleep } from "node:timers/promises";
 import http from "node:http";
 import http2 from "node:http2";
 import type net from "node:net";
@@ -60,31 +61,60 @@ export const authorityOf = (target: Pick<Target, "host" | "port" | "secure">) =>
   return target.port !== (target.secure ? 443 : 80) ? `${host}:${target.port}` : host;
 };
 
-export async function sendUpstream(target: Target, out: Outgoing, signal: AbortSignal): Promise<Answer> {
-  for (let retries = 0; ; retries++) {
+const transient = new Set(["EAI_AGAIN", "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "ENETDOWN", "EPIPE"]);
+
+// One setup budget per inbound request. Never time out an accepted turn just to retry it.
+async function withRetry<T>(signal: AbortSignal, attempt: (retry: number, timeout: number) => Promise<T>): Promise<T> {
+  const deadline = performance.now() + 8000;
+  let last: unknown;
+  for (let retry = 0; ; retry++) {
+    signal.throwIfAborted();
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) throw last;
     try {
-      return { ...(await sendOnce(target, out, signal)), retries };
+      return await attempt(retry, Math.min(3000, remaining));
     } catch (error) {
-      if (!(error as Retryable).retryable || retries >= 1 || signal.aborted) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      const delay = Math.floor(Math.min(2000, 250 * 2 ** retry) * (0.8 + Math.random() * 0.4));
+      if (!(error as Retryable)?.retryable || retry >= 6 || signal.aborted || performance.now() + delay >= deadline) throw error;
+      last = error;
+      await sleep(delay, undefined, { signal });
     }
   }
 }
 
-async function sendOnce(target: Target, out: Outgoing, signal: AbortSignal): Promise<Omit<Answer, "retries">> {
+async function dial(target: Target, signal: AbortSignal, h2: boolean, timeout: number) {
+  try {
+    return await connectUpstream(target.via, target.host, signal, target.port, target.secure, h2 ? ["h2", "http/1.1"] : ["http/1.1"], timeout);
+  } catch (error) {
+    if (transient.has((error as NodeJS.ErrnoException).code ?? "")) throw retryable(error);
+    throw error;
+  }
+}
+
+// Retry only the dial. No Upgrade bytes or WebSocket frames have been forwarded yet.
+export function connectWebSocket(target: Target, signal: AbortSignal) {
+  return withRetry(signal, (_, timeout) => dial(target, signal, false, timeout));
+}
+
+export function sendUpstream(target: Target, out: Outgoing, signal: AbortSignal): Promise<Answer> {
+  return withRetry(signal, async (retries, timeout) => ({
+    ...await sendOnce(target, out, signal, retries === 0, timeout), retries,
+  }));
+}
+
+async function sendOnce(target: Target, out: Outgoing, signal: AbortSignal, reuse: boolean, timeout: number): Promise<Omit<Answer, "retries">> {
   const key = keyOf(target);
   const now = Date.now();
   const h1Until = http1Until.get(key) ?? 0;
   if (h1Until > 0 && h1Until <= now) http1Until.delete(key);
   const h2 = H2_ENABLED && target.secure && h1Until <= now;
-  if (h2) {
+  if (h2 && reuse) {
     const pooled = pick(key);
     if (pooled) return onHttp2(pooled, target, out, signal, true, 0);
   }
   const started = Date.now();
-  let socket: net.Socket;
-  // Nothing has been sent yet: a connection that cannot be made is tried again.
-  try { socket = await connectUpstream(target.via, target.host, signal, target.port, target.secure, h2 ? ["h2", "http/1.1"] : ["http/1.1"]); } catch (error) { throw retryable(error); }
+  const socket = await dial(target, signal, h2, timeout);
+  if (signal.aborted) { socket.destroy(); signal.throwIfAborted(); }
   const connectMs = Date.now() - started;
   if (h2 && (socket as tls.TLSSocket).alpnProtocol === "h2") return onHttp2(adopt(key, target, socket), target, out, signal, false, connectMs);
   if (h2) {
@@ -154,7 +184,13 @@ function onHttp2(pooled: Pooled, target: Target, out: Outgoing, signal: AbortSig
   for (const [name, value] of Object.entries(out.headers)) if (!HOP_BY_HOP.has(name) && !NOT_IN_H2.has(name)) headers[name] = value;
   let stream: http2.ClientHttp2Stream;
   // The connection would not take a new request (it is closing): nothing was sent.
-  try { stream = pooled.session.request(headers, { endStream: !out.body?.length }); } catch (error) { pooled.closing = true; return Promise.reject(retryable(error)); }
+  try { stream = pooled.session.request(headers, { endStream: !out.body?.length }); } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ERR_HTTP2_GOAWAY_SESSION" && code !== "ERR_HTTP2_INVALID_SESSION") return Promise.reject(error);
+    pooled.closing = true;
+    if (!pooled.active) pooled.session.close();
+    return Promise.reject(retryable(error));
+  }
   pooled.active++;
   const cancel = () => { if (!stream.closed) stream.close(NGHTTP2_CANCEL); };
   signal.addEventListener("abort", cancel, { once: true });
@@ -166,7 +202,10 @@ function onHttp2(pooled: Pooled, target: Target, out: Outgoing, signal: AbortSig
     if (pooled.closing && pooled.active === 0 && !pooled.session.closed) pooled.session.close();
   });
   return new Promise((resolve, reject) => {
+    let started = false;
+    stream.once("headers", () => { started = true; });
     stream.once("response", (received) => {
+      started = true;
       pooled.heard = Date.now();
       const back: Record<string, string | string[]> = {};
       for (const [name, value] of Object.entries(received)) if (!name.startsWith(":") && value !== undefined && !HOP_BY_HOP.has(name)) back[name] = value as string | string[];
@@ -193,7 +232,7 @@ function onHttp2(pooled: Pooled, target: Target, out: Outgoing, signal: AbortSig
       resolve({ status, headers: back, body, proto: "h2", reused, connectMs, cancel });
     });
     // A refused stream (also one past the last a closing connection accepted) never reached the service.
-    const failed = (error: Error) => reject(stream.rstCode === NGHTTP2_REFUSED_STREAM ? retryable(error) : error);
+    const failed = (error: Error) => reject(!started && stream.rstCode === NGHTTP2_REFUSED_STREAM ? retryable(error) : error);
     stream.once("error", failed);
     stream.once("close", () => failed(new Error(`upstream closed the request (HTTP/2 code ${stream.rstCode ?? "none"})`)));
     if (out.body?.length) stream.end(out.body);

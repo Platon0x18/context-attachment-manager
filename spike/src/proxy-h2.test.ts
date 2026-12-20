@@ -121,6 +121,7 @@ test("a stream the service refuses is sent again, and the client sees the answer
   assert.equal(result.status, 200);
   assert.equal(String(result.body), "second try");
   assert.equal(seen.streams.length, 2);
+  assert.equal(seen.sessions, 2);
   assert.deepEqual(seen.streams[0].body, seen.streams[1].body, "the same body went out again");
 });
 
