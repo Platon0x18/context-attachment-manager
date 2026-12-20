@@ -96,13 +96,28 @@ export function connectWebSocket(target: Target, signal: AbortSignal) {
   return withRetry(signal, (_, timeout) => dial(target, signal, false, timeout));
 }
 
-export function sendUpstream(target: Target, out: Outgoing, signal: AbortSignal): Promise<Answer> {
-  return withRetry(signal, async (retries, timeout) => ({
-    ...await sendOnce(target, out, signal, retries === 0, timeout), retries,
-  }));
+// Per-request counters only. Never retain an Error, body, host or headers here.
+export type SetupTrace = { attempts: number; stage: "connect" | "dispatch" | "headers" | "refused"; lastFailure?: string };
+
+export function sendUpstream(target: Target, out: Outgoing, signal: AbortSignal, trace?: SetupTrace): Promise<Answer> {
+  return withRetry(signal, async (retries, timeout) => {
+    if (trace) { trace.attempts++; trace.stage = "connect"; }
+    try {
+      const answer = await sendOnce(target, out, signal, retries === 0, timeout, trace);
+      if (trace) trace.stage = "headers";
+      return { ...answer, retries };
+    } catch (error) {
+      if (trace) {
+        const code = (error as NodeJS.ErrnoException)?.code ?? "";
+        if ((error as Retryable)?.retryable && trace.stage !== "connect") trace.stage = "refused";
+        trace.lastFailure = transient.has(code) ? code : "other";
+      }
+      throw error;
+    }
+  });
 }
 
-async function sendOnce(target: Target, out: Outgoing, signal: AbortSignal, reuse: boolean, timeout: number): Promise<Omit<Answer, "retries">> {
+async function sendOnce(target: Target, out: Outgoing, signal: AbortSignal, reuse: boolean, timeout: number, trace?: SetupTrace): Promise<Omit<Answer, "retries">> {
   const key = keyOf(target);
   const now = Date.now();
   const h1Until = http1Until.get(key) ?? 0;
@@ -110,11 +125,15 @@ async function sendOnce(target: Target, out: Outgoing, signal: AbortSignal, reus
   const h2 = H2_ENABLED && target.secure && h1Until <= now;
   if (h2 && reuse) {
     const pooled = pick(key);
-    if (pooled) return onHttp2(pooled, target, out, signal, true, 0);
+    if (pooled) {
+      if (trace) trace.stage = "dispatch";
+      return onHttp2(pooled, target, out, signal, true, 0);
+    }
   }
   const started = Date.now();
   const socket = await dial(target, signal, h2, timeout);
   if (signal.aborted) { socket.destroy(); signal.throwIfAborted(); }
+  if (trace) trace.stage = "dispatch";
   const connectMs = Date.now() - started;
   if (h2 && (socket as tls.TLSSocket).alpnProtocol === "h2") return onHttp2(adopt(key, target, socket), target, out, signal, false, connectMs);
   if (h2) {

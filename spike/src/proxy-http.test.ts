@@ -1,7 +1,7 @@
 // Real loopback HTTP tests for the engine's cancellation and broken-response handling.
 // The child fixture replaces only the outbound TLS handshake; no remote service or model is contacted.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -27,8 +27,9 @@ async function bounded<T>(promise: Promise<T>, message: string, ms = 2000): Prom
   } finally { clearTimeout(timer!); }
 }
 
-async function fixture(t: TestContext, handler: http.RequestListener, connectDelay = 0, engineArgs: string[] = [], failures = 0) {
+async function fixture(t: TestContext, handler: http.RequestListener, connectDelay = 0, engineArgs: string[] = [], failures = 0, guard = false) {
   const root = mkdtempSync(join(tmpdir(), "cam-http-lifecycle-"));
+  if (guard) writeFileSync(join(root, "codex-stop-replay"), "");
   const upstream = http.createServer(handler);
   const sockets = new Set<net.Socket>();
   upstream.on("connection", socket => {
@@ -413,4 +414,54 @@ test("Codex's API-key requests reach api.openai.com/v1, over HTTP and WebSocket"
   t.after(() => socket.destroy());
   socket.write(["GET /backend-api/codex/responses HTTP/1.1", `Host: 127.0.0.1:${port}`, "Authorization: Bearer sk-test-not-a-real-key", "Connection: Upgrade", "Upgrade: websocket", "Sec-WebSocket-Version: 13", "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==", "", ""].join("\r\n"));
   assert.deepEqual(await bounded(upgraded, "upgrade did not reach the upstream"), { host: "api.openai.com", url: "/v1/responses" });
+});
+
+for (const failure of ["lost", "eof", "down", "disabled"]) test("Codex replay guard: " + failure, async t => {
+  let accepted = 0;
+  const { port, root } = await fixture(t, async (req, res) => {
+    await buffer(req);
+    accepted++;
+    if (accepted === 1 && failure !== "eof") return res.destroy();
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('event: response.created\r\ndata: {"type":"response.created"}\r\n\r\n');
+    if (accepted === 1) return res.end();
+    res.write('event: response.comp');
+    res.end('leted\r\ndata: {"type":"response.completed"}\r\n\r\n');
+  }, 0, [], failure === "down" ? 100 : 0, failure !== "disabled");
+  const post = async (turn: string) => {
+    const response = await fetch("http://127.0.0.1:" + port + "/backend-api/codex/responses", {
+      method: "POST", headers: { "content-type": "application/json",
+        "x-codex-turn-metadata": JSON.stringify({ thread_id: THREAD, turn_id: turn }) },
+      body: '{"input":[],"stream":true}',
+    });
+    return { status: response.status, text: await response.text() };
+  };
+  const first = await post("turn1");
+  if (failure === "disabled") {
+    assert.equal(first.status, 502);
+    return;
+  }
+  if (failure === "down") {
+    assert.equal(first.status, 400);
+    assert.equal(JSON.parse(first.text).error.code, "cam_not_delivered");
+    assert.equal(accepted, 0);
+    return;
+  }
+  assert.equal(first.status, failure === "lost" ? 400 : 200);
+  const retry = await post("turn1");
+  assert.equal(retry.status, 400);
+  assert.equal(JSON.parse(retry.text).error.code, "cam_outcome_unknown");
+  assert.equal(accepted, 1);
+  // A new turn is independent. A completed response also allows tool follow-ups.
+  assert.equal((await post("turn2")).status, 200);
+  assert.equal((await post("turn2")).status, 200);
+  assert.equal(accepted, 3);
+  const report = execFileSync(process.execPath, [join(import.meta.dirname, "cam-network-report.ts")], {
+    env: { ...process.env, CAM_DATA_DIR: root }, encoding: "utf8",
+  });
+  assert.ok(!report.includes(THREAD));
+  const rows = JSON.parse(report);
+  assert.equal(rows[1].phase, "blocked");
+  assert.equal(rows[1].attempts, 0);
+  assert.equal(rows.at(-1).sameWireBody, true);
 });

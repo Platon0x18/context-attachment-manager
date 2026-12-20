@@ -20,9 +20,10 @@
 // The way to the services is core/engine/transport.ts; what is particular to Codex and to Claude Code is in
 // adapters/codex/engine.ts, adapters/claude/engine.ts and adapters/claude/panel-web.ts.
 
+import { createHmac, randomBytes } from "node:crypto";
 import http, { type IncomingHttpHeaders } from "node:http";
 import type net from "node:net";
-import { mkdirSync, readFileSync, watch, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, watch, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Duplex } from "node:stream";
@@ -46,7 +47,7 @@ import { pruneDiskCaches, prunePlatformOrphans } from "./core/disk-cache.ts";
 import { REMEMBERED, type SentPrefix } from "./adapters/protocols/anthropic-messages/cache.ts";
 import { readThinkingRecord, recordSent, writeThinkingRecord, type ThinkingRecord } from "./adapters/protocols/anthropic-messages/thinking.ts";
 import { decodeBodyAsync, encodeBodyAsync, HOP_BY_HOP, log, outboundProxy, ownRequest, parseBodyAsync, readSystemProxyAsync, redactImages, type ParsedBody } from "./core/engine/transport.ts";
-import { connectWebSocket, sendUpstream } from "./core/engine/upstream.ts";
+import { connectWebSocket, sendUpstream, type SetupTrace } from "./core/engine/upstream.ts";
 import { BodyTooLarge, readManagedBody, requestLimit } from "./core/engine/request-body.ts";
 import { isEntryPoint } from "./core/entry.ts";
 import { LruCache } from "./core/memory.ts";
@@ -112,6 +113,40 @@ export function forwardHeaders(headers: IncomingHttpHeaders, upstream = UPSTREAM
   for (const [name, value] of Object.entries(headers)) if (value !== undefined && !HOP_BY_HOP.has(name) && !removed.has(name) && !name.startsWith("x-cam-")) out[name] = value;
   out.host = upstream;
   return out;
+}
+
+// Observe only small SSE line prefixes. A clean HTTP EOF can still cut off a
+// Responses turn. Never buffer an entire event or parse model output.
+function responseEvents() {
+  let prefix = "";
+  let completed = false;
+  let completionEvent = false;
+  let data = false;
+  const line = () => {
+    if (!prefix) {
+      if (completionEvent && data) completed = true;
+      completionEvent = data = false;
+    } else if (/^event:\s*response\.completed\s*$/.test(prefix)) {
+      completionEvent = true;
+    } else if (/^data:\s*\S/.test(prefix)) {
+      data = true;
+      if (/^data:\s*\{\s*"type"\s*:\s*"response\.completed"/.test(prefix)) completionEvent = true;
+    }
+    prefix = "";
+  };
+  return {
+    push(chunk: Buffer) {
+      for (let start = 0; start < chunk.length && !completed;) {
+        const end = chunk.indexOf(10, start);
+        prefix += chunk.toString("latin1", start, Math.min(end < 0 ? chunk.length : end, start + 192 - prefix.length));
+        if (end < 0) break;
+        if (prefix.endsWith("\r")) prefix = prefix.slice(0, -1);
+        line();
+        start = end + 1;
+      }
+    },
+    interrupted: () => !completed,
+  };
 }
 
 // Metadata only: counts and sizes, never text or image content.
@@ -202,6 +237,13 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
   }
   // --force-http answers every Responses WebSocket upgrade with 426, Codex's own signal to use HTTP for the session.
   const forceHttp = process.argv.includes("--force-http");
+  // Experimental, scoped to this data directory. HTTP can convey a terminal
+  // error before response headers, unlike a lost WebSocket connection.
+  const stopReplay = existsSync(join(root, "codex-stop-replay"));
+  const interrupted = new LruCache<number>(256);
+  // Compare consecutive wire bodies only within a turn. No digest or key in logs.
+  const compareKey = stopReplay ? randomBytes(32) : null;
+  const previousBody = new LruCache<string>(256);
   const wsRecovery = new WsRecovery();
   const dumpDir = process.argv.includes("--dump-requests") ? join(dataDir(), "p2", "requests") : null;
   const sessionsDir = join(codexHome(), "sessions");
@@ -487,6 +529,12 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     const upstream = route.host;
     const platform = route.platform ?? (upstream === CLAUDE_HOST ? "claude" : "codex");
     const identity = requestIdentity(req.headers);
+    const guarded = stopReplay && platform === "codex" && req.method === "POST" && /\/responses$/.test(path);
+    const turnKey = guarded && typeof identity.threadId === "string" && identity.threadId && typeof identity.turnId === "string" && identity.turnId
+      ? JSON.stringify([route.host, route.port, route.url.split("?")[0], identity.threadId, identity.turnId]) : null;
+    const rememberInterruption = () => {
+      if (turnKey) interrupted.set(turnKey, performance.now() + 300_000);
+    };
     const peer = req.method === "POST" ? handoffPeer(route, req.headers) : null;
     const appProfile = req.method === "POST" && platform === "antigravity" ? handoff.google.bootstrap(route,req.headers) : null;
     const prepareHandoff = (json: Json, available: number) => {
@@ -516,7 +564,8 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     let responseBytes = 0;
     let status = 0;
     let finished = false;
-    let extra: Json = {};
+    const setupTrace: SetupTrace | undefined = guarded ? { attempts: 0, stage: "connect" } : undefined;
+    let extra: Json = setupTrace ? { setupTrace } : {};
     const dumpName = (suffix: string) => join(dumpDir!, `${new Date(started).toISOString().replaceAll(":", "-")}-${id}${suffix}`);
     let decodedBytes: number | null = null;
     let details: Json = {};
@@ -556,6 +605,21 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
         if (claudeSession && (claudeConversationRequest(details) || extra.rewrite?.blocked)) recordRequest(claudeSession, imageSizes ? { ...entry, imageSizes } : entry, claudeRequestStatsDirOf());
       } catch { /* lost: this request's log line and statistics */ }
     };
+    // Codex CLI 0.179 retries 502, 424 and 409. A local 400 rejects automatic
+    // replay without claiming that the provider returned a response.
+    const stop = (undelivered: boolean) => {
+      const code = undelivered ? "cam_not_delivered" : "cam_outcome_unknown";
+      const message = say(currentLang(), undelivered ? "proxy.notDelivered" : "proxy.outcomeUnknown");
+      extra = { ...extra, localStatus: 400, localError: code };
+      res.writeHead(400, { "content-type": "application/json", "cache-control": "no-store" });
+      res.end(JSON.stringify({ error: { type: "cam_error", code, message } }));
+      finish(code);
+    };
+    if (turnKey && (interrupted.get(turnKey) ?? 0) > performance.now()) {
+      req.resume();
+      stop(false);
+      return;
+    }
     // What to send, in order: body null streams the request through unchanged. v0.4: Anthropic refusing an attempt's
     // thinking after the changed history (thinkingRejected) moves on to the next one (see ClaudeAttempt), the last being
     // the original as Claude Code built it; the statistics say which went out (the panel shows a fallback).
@@ -624,6 +688,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
         return send(rebuilt, fallbackBody);
       }
       const outgoing = forwardHeaders(req.headers, upstream, route.platform);
+      if (guarded) outgoing["accept-encoding"] = "identity";
       const hostname = upstream.includes(":") ? `[${upstream}]` : upstream;
       outgoing.host = route.port && route.port !== (route.protocol === "http:" ? 80 : 443) ? `${hostname}:${route.port}` : hostname;
       if (body) outgoing["content-length"] = String(body.length);
@@ -645,7 +710,15 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
       const usage = requestUsage(report, decodedBytes, edited ? raw?.length ?? report?.decodedAfter : decodedBytes);
       raw = undefined;
       const target = { host: upstream, port: route.port ?? (route.protocol === "http:" ? 80 : 443), secure: route.protocol !== "http:", via: viaOf(upstream) };
-      sendUpstream(target, { method: req.method ?? "GET", path: route.url, headers: outgoing, body }, connecting.signal).then((answer) => {
+      if (turnKey && compareKey) {
+        if (body && body.length <= 1024 * 1024) {
+          const digest = createHmac("sha256", compareKey).update(body).digest("hex");
+          const previous = previousBody.get(turnKey);
+          if (previous) extra.sameWireBody = digest === previous;
+          previousBody.set(turnKey, digest);
+        } else previousBody.delete(turnKey);
+      }
+      sendUpstream(target, { method: req.method ?? "GET", path: route.url, headers: outgoing, body }, connecting.signal, setupTrace).then((answer) => {
         // The client can cancel while the request is on its way.
         if (res.destroyed) { attempts.length = 0; answer.cancel(); return; }
         status = answer.status;
@@ -702,12 +775,20 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
         if (usage && status >= 200 && status < 300) res.once("finish", () => recordUsage(usage, root));
         // Experiments only (--dump-requests): the response too, for its usage and what Anthropic changed.
         const captured: Buffer[] = [];
+        const events = turnKey && status === 200 && /^text\/event-stream\b/i.test(String(headers["content-type"])) &&
+          (!headers["content-encoding"] || headers["content-encoding"] === "identity") ? responseEvents() : null;
         stream.on("data", (chunk: Buffer) => {
+          events?.push(chunk);
           responseBytes += chunk.length;
           if (appProfile ? responseBytes <= profileLimit : dumpDir && claudeSession && responseBytes <= 8 * 1024 * 1024) captured.push(chunk);
         });
         stream.pipe(res);
         stream.on("end", () => {
+          if (events?.interrupted()) {
+            rememberInterruption();
+            finish("cam_missing_completion");
+            return;
+          }
           if (appProfile) {
             if (responseBytes <= profileLimit) appProfile(status,Buffer.concat(captured),headers["content-encoding"] as string | undefined);
             finish();
@@ -724,7 +805,11 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
           finish();
         });
         // A partial response cannot be ended as if it were complete: propagate the broken stream to Codex.
-        stream.on("error", (error) => { finish(String(error)); res.destroy(error); });
+        stream.on("error", (error) => {
+          if (!res.writableFinished) rememberInterruption();
+          finish(guarded ? "cam_stream_interrupted" : String(error));
+          res.destroy(error);
+        });
         // Log once, and release the upstream stream when the client no longer consumes it.
         res.on("close", () => {
           if (!res.writableFinished) answer.cancel();
@@ -732,6 +817,12 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
         });
       }, (error) => {
         attempts.length = 0;
+        if (guarded && !res.destroyed && !res.headersSent) {
+          const undelivered = setupTrace?.stage === "connect" || setupTrace?.stage === "refused";
+          if (!undelivered) rememberInterruption();
+          stop(undelivered);
+          return;
+        }
         if (!res.destroyed) {
           if (!res.headersSent) res.writeHead(502, { "content-type": "text/plain" });
           res.end(`codex-attachment-manager proxy: cannot reach ${upstream}`);
@@ -917,7 +1008,8 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     const thread = identity.threadId;
     const required = /\/responses$/.test(path) && needsRewrite(thread, selectionDir, sessionsDir, identity.forkedFrom);
     let attempt: WsAttempt | undefined;
-    if (required && !forceHttp && thread && route.host === UPSTREAM_HOST && !route.platform &&
+    const guardedUpgrade = stopReplay && (route.platform ? route.platform === "codex" : route.host !== CLAUDE_HOST);
+    if (required && !guardedUpgrade && !forceHttp && thread && route.host === UPSTREAM_HOST && !route.platform &&
         req.method === "GET" && req.headers["sec-websocket-version"] === "13" && req.headers.upgrade?.toLowerCase() === "websocket" &&
         path === CODEX_BASE + "responses" && !identity.parentThreadId && !identity.forkedFrom && !identity.subagentKind &&
         typeof req.headers["sec-websocket-key"] === "string") {
@@ -931,9 +1023,9 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
       } catch { /* no proof */ }
     }
     const managed = !!attempt;
-    if (/\/responses$/.test(path) && (forceHttp || (required && !managed))) {
+    if (/\/responses$/.test(path) && (guardedUpgrade || forceHttp || (required && !managed))) {
       client.end("HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
-      log({ at: new Date(started).toISOString(), id, transport: "websocket", path, declined: 426, reason: forceHttp ? "--force-http" : "thread needs its requests rewritten", ...identity });
+      log({ at: new Date(started).toISOString(), id, transport: "websocket", path, declined: 426, reason: guardedUpgrade ? "codex-stop-replay" : forceHttp ? "--force-http" : "thread needs its requests rewritten", ...identity });
       return;
     }
     let up = managed ? 0 : head.length;
