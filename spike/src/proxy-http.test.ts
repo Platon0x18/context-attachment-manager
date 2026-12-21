@@ -940,3 +940,45 @@ test("bounded pings keep the same POST alive without changing framed, encoded or
   }
   assert.deepEqual(sequence,[]);
 });
+
+test("a late reasoning item allows one native correction even with concurrent copies", async t => {
+  const turnId="01960000-0123-7002-a000-010203040506";
+  const initial=[{type:"message",role:"user",id:"msg_01960000-0001-7111-b000-010203040506",content:[{type:"input_text",text:"start"}]}];
+  const closed=Promise.withResolvers<void>(), emitLate=Promise.withResolvers<void>();
+  let accepted=0;
+  const {port}=await fixture(t,async(req,res)=>{
+    await buffer(req);
+    res.writeHead(200,{"content-type":"text/event-stream"});
+    if(++accepted===1){
+      res.on("close",()=>closed.resolve());
+      res.write('data: {"type":"response.created","response":{"id":"r","status":"in_progress","output":[]}}\n\n');
+      await emitLate.promise;
+      res.write('data: {"type":"response.output_item.done","item":{"type":"reasoning","id":"rs","encrypted_content":"marker"}}\n\ndata: {');
+      return;
+    }
+    res.end('data: {"type":"response.completed","response":{"id":"success","status":"completed","output":[]}}\n\n');
+  },0,[],0,true);
+  const stream=await guardedResponse(port,turnId,initial,"responses",5);
+  const arrived=Promise.withResolvers<void>();
+  let received="";
+  stream.on("data",b=>{received+=b;if(received.endsWith("data: {"))arrived.resolve()});
+  const now=Date.now(),h=now.toString(16).padStart(12,"0");
+  const next={...initial[0],id:"msg_"+h.slice(0,8)+"-"+h.slice(8)+"-7abc-b000-000000000001",
+    content:[{type:"input_text",text:"new message"}],internal_chat_message_metadata_passthrough:{
+      turn_id:turnId,create_time:now/1000,content_item_kinds:["user.text"],content_item_metadata:[{provenance:{type:"user"}}]}};
+  await new Promise(r=>setTimeout(r,30));
+  emitLate.resolve();
+  await bounded(arrived.promise,"late item");
+  stream.destroy();
+  await bounded(closed.promise,"client close");
+  const send=async(suffix:unknown[])=>{
+    const r=await guardedResponse(port,turnId,[...initial,...suffix],"responses",5);
+    await buffer(r);
+    return r.statusCode;
+  };
+  assert.equal(await send([]),400);
+  assert.equal(await send([{...next,internal_chat_message_metadata_passthrough:undefined}]),400);
+  assert.deepEqual((await Promise.all([send([next]),send([next]),send([next])])).sort(),[200,400,400]);
+  assert.equal(await send([next]),400);
+  assert.equal(accepted,2);
+});

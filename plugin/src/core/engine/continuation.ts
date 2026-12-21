@@ -35,7 +35,8 @@ function windowNumber(thread?: string | null, header?: string | null): number | 
 // new ID, elapsed time or client close alone is never a continuation proof.
 type ImageKey = (part: object) => {contentId: string; mime: string | null} | undefined;
 type Prefix = { window: number; count: number; digest: string };
-type Native = { turn: string; start: number; required: boolean };
+type OutputTiming = { opened: number; done: number[] };
+type Native = { turn: string; start: number; required: boolean; timing?: OutputTiming };
 type Steer = Prefix & { native?: Native; outputs: string[]; afterResult?: string; since?: number; afterCheckpoint?: boolean };
 const userId = /^msg_[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
@@ -87,7 +88,7 @@ function nativeStatus(item: Item, meta: Item, created: number) {
 
 // Accept up to 32 fresh messages and at most one record of each known
 // status type. Only fixed reason codes reach logs.
-function nativeMessages(input: Item[], first: number, proof: Native) {
+function nativeMessages(input: Item[], first: number, proof: Native, omittedFrom?: number) {
   if (first >= input.length || input.length - first > 34) return "count";
   const now = Date.now();
   const statuses = new Set<string>();
@@ -100,6 +101,14 @@ function nativeMessages(input: Item[], first: number, proof: Native) {
     const stamp = Number.parseInt(item.id.slice(4,12) + item.id.slice(13,17),16);
     if (!Number.isSafeInteger(created) || created < proof.start || created > now ||
         stamp < proof.start || stamp > now || Math.abs(stamp - created) > 1000) return "time";
+    if (omittedFrom !== undefined && i === first) {
+      // Codex can freeze the next POST while CAM is still reading the old
+      // stream. Only the native user record can establish this ordering.
+      const timing = proof.timing;
+      if (!timing || timing.opened < proof.start || Math.min(stamp, created) < timing.opened ||
+          !timing.done.slice(omittedFrom).every(t => t > Math.max(stamp, created) && t <= now)) return "output-order";
+      if (item.status != null || item.output != null || item.tool_calls != null) return "item";
+    }
     if (item.role === "developer") {
       const status = nativeStatus(item, meta, created);
       if (i === first || !status || statuses.has(status)) return "context";
@@ -154,7 +163,7 @@ function prefixOf(input: Item[], window: number, results: Calls, prior?: Steer, 
   const ids = new Set<string>();
   const hash = createHash("sha256");
   let matched = false;
-  let nativeMatch: "user-metadata" | "user-clock" | "user-sessions" | undefined;
+  let nativeMatch: "user-metadata" | "user-clock" | "user-sessions" | "user-before-output" | undefined;
   let declined = prior && (window !== prior.window ? "window" : input.length <= prior.count ? "count" : "prefix");
   try {
     for (const [n, item] of input.entries()) {
@@ -164,14 +173,23 @@ function prefixOf(input: Item[], window: number, results: Calls, prior?: Steer, 
       }
       if (prior && n === prior.count && window === prior.window &&
           hash.copy().digest("hex") === prior.digest) {
-        const first = n + prior.outputs.length;
-        const suffix = prior.native && prior.native.turn === turn ? nativeMessages(input, first, prior.native) : "turn";
+        // Only a trailing run of late reasoning/commentary may be absent.
+        // Retained items must match in order. Never skip a changed item,
+        // a tool, a checkpoint or an unverified user record.
+        let kept = 0;
+        while (kept < prior.outputs.length && outputKey(input[n+kept]) === prior.outputs[kept]) kept++;
+        const missing = kept < prior.outputs.length;
+        const first = n + kept;
+        const proof = prior.native;
+        const suffix = !proof || proof.turn !== turn ? "turn" :
+          missing && (proof.timing?.done.length !== prior.outputs.length || input[first]?.role !== "user") ? "outputs" :
+          nativeMessages(input, first, proof, missing ? kept : undefined);
         const native = suffix === "user-metadata" || suffix === "user-clock" || suffix === "user-sessions";
-        const single = !prior.native?.required && first + 1 === input.length &&
+        const single = !missing && !proof?.required && first + 1 === input.length &&
           (compactAgain || (direct && valid(tail.id) && freshUser(prior, tail.id)));
-        matched = !!(native || single) && prior.outputs.every((key, i) => outputKey(input[n+i]) === key);
-        if (matched && native) nativeMatch = suffix;
-        declined = matched ? undefined : (native || single) ? "outputs" : suffix;
+        matched = native || single;
+        if (native) nativeMatch = missing ? "user-before-output" : suffix;
+        declined = matched ? undefined : suffix;
       }
       hash.update(JSON.stringify(item, (_k, v) => {
         if (!v || typeof v !== "object" || !Object.getOwnPropertyDescriptor(v, "image_url")?.get) return v;
@@ -249,11 +267,11 @@ export function provesProgress(fence: Fence, history: ReturnType<typeof toolHist
 }
 
 export function nativeSteer(history: ReturnType<typeof toolHistory>, start: number,
-    ordinary?: Steer, outputs: string[] = []): Steer | undefined {
+    ordinary?: Steer, outputs: string[] = [], timing?: OutputTiming): Steer | undefined {
   const state = history?.steering;
   if (!state?.turn || history?.triggers) return ordinary;
   const base = ordinary ?? { ...state.prefix, outputs: outputs.slice() };
-  return { ...base, native: { turn: state.turn, start, required: !ordinary } };
+  return { ...base, native: { turn: state.turn, start, required: !ordinary, timing } };
 }
 
 // Codex can stop reading as soon as a complete SSE event arrives. HTTP close alone
@@ -265,6 +283,7 @@ export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: 
   let disallowNative = false;
   let opened = false;
   const outputs: string[] = [];
+  let timing: OutputTiming | undefined;
   let added: {id: string; type: string} | undefined;
   let pendingCall: {id: string; field: string; index?: number} | undefined;
   function observe(e: any) {
@@ -308,7 +327,10 @@ export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: 
       } else {
         const key = outputKey(x);
         if (!key || outputs.length >= 4 || (added && (added.id !== x.id || added.type !== x.type))) eligible = false;
-        else outputs.push(key);
+        else {
+          outputs.push(key);
+          timing?.done.push(Date.now());
+        }
         added = undefined;
       }
       return;
@@ -382,7 +404,10 @@ export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: 
     if (e?.type === "response.created") {
       if (created || (response !== undefined && (!response || typeof response !== "object" || Array.isArray(response))) ||
           (response?.id !== undefined && !valid(response.id))) conflict = true;
-      else started = response?.id;
+      else {
+        started = response?.id;
+        if (started && history?.steering?.turn) timing = { opened: Date.now(), done: [] };
+      }
       created = true;
       return;
     }
@@ -474,7 +499,8 @@ export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: 
     // event. Do not promote partial SSE to a successful response.
     native: (start: number, ordinary?: Steer): Steer | undefined => {
       if (completed || conflict || disallowNative || items.size || overflow || history?.compacting) return ordinary;
-      return nativeSteer(history, start, ordinary, outputs);
+      const snapshot = timing?.done.length ? {opened:timing.opened, done:timing.done.slice()} : undefined;
+      return nativeSteer(history, start, ordinary, outputs, snapshot);
     },
     checkpoint: () => completed && !conflict ? checkpoint : undefined,
     interrupted: () => !completed || conflict,

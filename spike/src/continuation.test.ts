@@ -433,3 +433,57 @@ test("no idle notification after terminal, error, conflicting or incomplete even
     assert.equal(stream.canPing(),false);
   }
 });
+
+test("native steering only omits a trailing sequence that finished after the user message", t => {
+  const turn = "01960000-0123-7002-a000-010203040506";
+  const base = Date.now() - 2000;
+  let now = base;
+  t.mock.method(Date, "now", () => now);
+  const user = (n: number, stamp = n) => ({
+    ...clientUser(base + stamp),
+    internal_chat_message_metadata_passthrough: {
+      turn_id: turn, create_time: (base + n) / 1000, content_item_kinds: ["user.text"],
+      content_item_metadata: [{provenance: {type: "user"}}],
+    },
+  });
+  const initial = [firstUser,call,result];
+  const state = toolHistory(initial,"lab","lab:5",undefined,undefined,turn);
+  const ev = responseEvents(state, () => assert.fail());
+  ev.push(Buffer.from(opened));
+  now += 100;
+  ev.push(Buffer.from(compactDone(reason)));
+  now += 100;
+  ev.push(Buffer.from(compactDone(comment) + "data: {"));
+  now += 100;
+  const steer = ev.native(base-10);
+  assert(steer?.native?.required);
+  assert.equal(steer.outputs.length,2);
+  const match = (suffix: unknown[], prefix: unknown[] = initial, w=5, id=turn) => {
+    const history = toolHistory([...prefix,...suffix],"lab","lab:"+w,steer,undefined,id);
+    return provesProgress({until:1,steer},history) ? history?.steering?.nativeMatch : undefined;
+  };
+  const before = user(50), between = user(150), after = user(250);
+  assert.equal(match([before]),"user-before-output");
+  assert.equal(match([reason,between]),"user-before-output");
+  assert.equal(match([reason,comment,after]),"user-metadata");
+  assert.equal(match([before,between]),"user-before-output");
+  for (const tail of [
+    [],[reason],[before,call,result],[call,result,before],[between],[after],[reason,after],
+    [user(-2)],[user(100)],[user(50,130)],[user(130,50)],[user(350)],[clientUser(base+50)],
+    [comment,before],[{...reason,encrypted_content:"changed"},between],[reason,reason,between],
+    [{...before,output:"tool"}],[{...before,tool_calls:[]}],[{...before,status:"completed"}],
+    [{...before,role:"developer"}],[{...before,content:[]}],[{...before,call_id:"fake"}],
+    [{...before,internal_chat_message_metadata_passthrough:{...before.internal_chat_message_metadata_passthrough,
+       content_item_metadata:[{provenance:{type:"tool"}}]}}]
+  ]) assert.equal(match(tail),undefined);
+  assert(!match([before],initial,6));
+  assert(!match([before],initial,5,"01960000-0123-7002-a000-010203040507"));
+  assert(!match([before],[firstUser,call,{...result,output:"changed"}]));
+  assert(!provesProgress({until:1,steer,calls:new Map()},toolHistory([...initial,before],"lab","lab:5",steer,undefined,turn)));
+  for (const tail of [compactDone({...call,call_id:"newer"}),event("response.failed",{}),
+    event("error",{}),added({type:"image_generation_call",id:"gen"}),end]) {
+    const blocked = responseEvents(state,()=>{});
+    blocked.push(Buffer.from(opened+compactDone(reason)+tail));
+    assert.equal(blocked.native(base-10),undefined);
+  }
+});

@@ -57,7 +57,7 @@ export async function run(trial, defaults) {
   let engine;
   try{
     const version=execFileSync("codex",["--version"],{env,cwd:tmp,encoding:"utf8"}).trim();
-    assert.equal(version,"codex-cli 0.179.0");
+    assert(["codex-cli 0.179.0","codex-cli 0.179.0-alpha.5.1"].includes(version),version);
     const port=await ports();
     env.CAM_ENGINE_PORT=String(port);
     engine=spawn(process.execPath,[path.resolve(import.meta.dirname,"../../../plugin/src/proxy.ts"),"--stay","--port",String(port)],{cwd:tmp,env,stdio:["ignore","ignore","inherit"]});
