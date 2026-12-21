@@ -941,9 +941,12 @@ test("bounded pings keep the same POST alive without changing framed, encoded or
   assert.deepEqual(sequence,[]);
 });
 
-test("a late reasoning item allows one native correction even with concurrent copies", async t => {
+for(const agent of [false,true]) test("late reasoning allows one concurrent native delivery: "+(agent?"agent":"user"), async t => {
   const turnId="01960000-0123-7002-a000-010203040506";
-  const initial=[{type:"message",role:"user",id:"msg_01960000-0001-7111-b000-010203040506",content:[{type:"input_text",text:"start"}]}];
+  const initial:unknown[]=[{type:"message",role:"user",id:"msg_01960000-0001-7111-b000-010203040506",content:[{type:"input_text",text:"start"}]}];
+  if(agent)initial.push(
+    {type:"function_call",call_id:"c",namespace:"collaboration",name:"spawn_agent",status:"completed"},
+    {type:"function_call_output",call_id:"c",output:'{"task_name":"/root/job"}'});
   const closed=Promise.withResolvers<void>(), emitLate=Promise.withResolvers<void>();
   let accepted=0;
   const {port}=await fixture(t,async(req,res)=>{
@@ -963,7 +966,11 @@ test("a late reasoning item allows one native correction even with concurrent co
   let received="";
   stream.on("data",b=>{received+=b;if(received.endsWith("data: {"))arrived.resolve()});
   const now=Date.now(),h=now.toString(16).padStart(12,"0");
-  const next={...initial[0],id:"msg_"+h.slice(0,8)+"-"+h.slice(8)+"-7abc-b000-000000000001",
+  const next=agent ? {type:"agent_message",author:"/root/job",recipient:"/root",
+    id:"amsg_01960000-0001-7111-b000-010203040506",content:[{type:"input_text",text:"done"}],
+    internal_chat_message_metadata_passthrough:{turn_id:turnId,create_time:now/1000,
+      content_item_metadata:[{provenance:{type:"tool",namespace:"collaboration"}}]}} :
+    {...initial[0] as object,id:"msg_"+h.slice(0,8)+"-"+h.slice(8)+"-7abc-b000-000000000001",
     content:[{type:"input_text",text:"new message"}],internal_chat_message_metadata_passthrough:{
       turn_id:turnId,create_time:now/1000,content_item_kinds:["user.text"],content_item_metadata:[{provenance:{type:"user"}}]}};
   await new Promise(r=>setTimeout(r,30));
@@ -1030,4 +1037,26 @@ test("native text bytes pass unchanged until an image arrives, pinned images sur
   assert.equal(entries[2].rewrite.images,1);
   assert.deepEqual(entries[3].rewrite.compacted.resent,["IMG-001"]);
   assert(entries.every(e=>e.status===200 && e.setupTrace.attempts===1));
+});
+
+test("the local generation prefix stays local and cannot select management or provider routes", async t=>{
+  const sent:string[]=[];
+  const {port}=await fixture(t,async(req,res)=>{
+    sent.push(req.url!);
+    await buffer(req);
+    res.writeHead(200,{"content-type":"text/event-stream"});
+    res.end('data: {"type":"response.completed","response":{"id":"success","status":"completed","output":[]}}\n\n');
+  },0,[],0,true);
+  const base="http://127.0.0.1:"+port+"/__cam/generate";
+  for(const path of ["/__cam/health","/__cam/routes/1234/responses","/v1/responses"]){
+    const r=await fetch(base+path);
+    assert.equal(r.status,421);await r.arrayBuffer();
+  }
+  const path="/backend-api/codex/responses?test=1";
+  const res=await fetch(base+path,{method:"POST",headers:{"content-type":"application/json",
+    "x-codex-window-id":THREAD+":0","x-codex-turn-metadata":JSON.stringify({thread_id:THREAD,turn_id:"gen"})},
+    body:JSON.stringify({input:[{type:"message",role:"user",content:"test"}],stream:true})});
+  await res.arrayBuffer();
+  assert.equal(res.status,200);
+  assert.deepEqual(sent,[path]);
 });

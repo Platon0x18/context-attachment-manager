@@ -18,6 +18,7 @@ const sha=b=>createHash("sha256").update(b.toString("base64")).digest("hex");
 async function trial(mode,port) {
   const before=mode.startsWith("baseline");
   const generate=mode.includes('generate');
+  const profile=mode.includes("profile");
   const heavy=mode==="window-indexed";
   const count=heavy?9:mode.includes("large")?25:6;
   const keep=mode.includes("five")?5:3;
@@ -70,7 +71,7 @@ async function trial(mode,port) {
   try{
     const p=await listen(server);
     const route=registerRoute({platform:"codex",baseUrl:"http://"+addr+":"+p+"/v1"},data);
-    const base=routeBaseUrl(port,route.id).replace("localhost",addr);
+    const base=routeBaseUrl(port,route.id).replace("localhost",addr)+(profile?"/__cam/generate":"");
     const provider='model_providers.localcam={name="Loopback",base_url="'+base+'",wire_api="responses",supports_websockets=false}';
     child=spawn("codex",["app-server","--stdio","-c",'model_provider="localcam"',"-c",provider,"-c",'model="gpt-6.2-sol"',"-c",'analytics.enabled=false',"-c",'check_for_update_on_startup=false'],
       {env,cwd:home,timeout:heavy?240000:55000,stdio:["pipe","pipe","pipe"]});
@@ -108,7 +109,7 @@ async function trial(mode,port) {
     const dir=path.join(data,"selection"),at=new Date().toISOString();
     fs.mkdirSync(path.join(dir,"visual"),{recursive:true});
     writeSelection({threadId:tid,auto:true,autoSince:at,autoAt:at,pinned:{},unchecked:{}},dir);
-    fs.writeFileSync(path.join(dir,"visual",tid+".keep"),String(keep));
+    if(!profile)fs.writeFileSync(path.join(dir,"visual",tid+".keep"),String(keep));
     for(phase=0;phase<2;phase++){
       gate=Promise.withResolvers();seen=false;
       turnId=(await rpc("turn/start",{threadId:tid,input:[{type:"text",text:"Lab only "+phase,text_elements:[]}]})).turn.id;
@@ -141,6 +142,7 @@ async function trial(mode,port) {
       console.log(JSON.stringify({input:r.decodedBytes,indexed:r.rewrite.indexedImageBytes,selected:r.rewrite.decodedAfter,wire:r.setupTrace.sentBytes,received:actual.at(-1)}));
       assert(r.decodedBytes>256*1024**2 && r.rewrite.indexedImageBytes>0 && r.rewrite.decodedAfter<50*1024**2);
     }
+    if(profile){assert(posts.every(x=>x.generationProfile));assert(!fs.existsSync(path.join(dir,"visual",tid+".keep")))}
     if(generate)assert.equal(posts.at(-1).rewrite.visualWindow.details.filter(x=>x.reason==="olderGeneration").length,2);
     console.log(JSON.stringify({mode,first,textPass:opening[0].textPass,firstImages:opening[1].rewrite.images,posts:posts.length,toolCalls:called.length,reply:"VISUAL_OK",count,actual:actual.map(x=>x.length),last:actual.at(-1),window:posts.at(-1)?.rewrite?.visualWindow,pass:true}));
     if(before)assert(actual.at(-1).length>=count);
@@ -155,4 +157,5 @@ await run(trial, [
   "window-five",
   "window-large",
   "generate",
+  "generate-profile",
 ]);

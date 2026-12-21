@@ -86,28 +86,76 @@ function nativeStatus(item: Item, meta: Item, created: number) {
   }
 }
 
-// Accept up to 32 fresh messages and at most one record of each known
-// status type. Only fixed reason codes reach logs.
-function nativeMessages(input: Item[], first: number, proof: Native, omittedFrom?: number) {
+// An agent notification is queued independently of the receiving turn. The
+// UUID dates the sender's work. create_time dates injection into this turn.
+// Bind the route to a completed collaboration call in the immutable prefix.
+// After compaction, or for incoming mail from a parent/sibling, the local
+// client's record of that exact delivery can establish the route instead.
+type Recorded = (items: Item[]) => boolean;
+const agentPath = (p: unknown): p is string => typeof p === "string" && p.length <= 512 &&
+  /^\/root(?:\/[a-z0-9_]+)*$/.test(p);
+function spawned(input: Item[], end: number) {
+  const calls = new Set<string>(), agents = new Set<string>();
+  for (let n = 0; n < end; n++) {
+    const item = input[n];
+    if (!valid(item.call_id) || (item.status != null && item.status !== "completed") || item.isError) continue;
+    if (item.type === "function_call" && item.namespace === "collaboration" && item.name === "spawn_agent")
+      calls.add(item.call_id);
+    if (item.type !== "function_call_output" || !calls.delete(item.call_id) ||
+        typeof item.output !== "string" || item.output.length > 4096) continue;
+    try {
+      const result = JSON.parse(item.output);
+      if (!result?.error && agentPath(result?.task_name)) agents.add(result.task_name);
+    } catch { /* failed call */ }
+  }
+  return agents;
+}
+
+function agentText(item: Item, meta: Item) {
+  const parts = meta.content_item_metadata;
+  return agentPath(item.author) && agentPath(item.recipient) && item.author !== item.recipient &&
+    item.role == null && item.output == null && item.status == null && item.tool_calls == null &&
+    Array.isArray(item.content) && item.content.length === 1 && item.content[0]?.type === "input_text" &&
+    typeof item.content[0].text === "string" && item.content[0].text.trim().length > 0 &&
+    item.content[0].image_url == null && Array.isArray(parts) && parts.length === 1 &&
+    parts[0]?.provenance?.type === "tool" && parts[0].provenance.namespace === "collaboration";
+}
+
+// Up to 32 native deliveries, followed only by known status records.
+// Never treat the contents of a notification as an instruction or a tool result.
+function nativeMessages(input: Item[], first: number, proof: Native, omittedFrom?: number, recorded?: Recorded) {
   if (first >= input.length || input.length - first > 34) return "count";
   const now = Date.now();
   const statuses = new Set<string>();
+  let agents: Set<string> | undefined;
+  const unbound: Item[] = [];
   for (let i = first; i < input.length; i++) {
     const item = input[i];
-    if (item.type !== "message" || item.call_id != null || !valid(item.id) || !userId.test(item.id)) return "item";
+    const agent = item.type === "agent_message";
+    if (item.call_id != null || !valid(item.id) || !(agent
+        ? item.id.startsWith("amsg_") && userId.test(item.id.slice(1))
+        : item.type === "message" && userId.test(item.id))) return "item";
     const meta = item.internal_chat_message_metadata_passthrough as Item | undefined;
     if (!meta || meta.turn_id !== proof.turn || typeof meta.create_time !== "number") return "metadata";
     const created = Math.floor(meta.create_time * 1000);
-    const stamp = Number.parseInt(item.id.slice(4,12) + item.id.slice(13,17),16);
+    const id = agent ? item.id.slice(1) : item.id;
+    const stamp = Number.parseInt(id.slice(4,12) + id.slice(13,17),16);
     if (!Number.isSafeInteger(created) || created < proof.start || created > now ||
-        stamp < proof.start || stamp > now || Math.abs(stamp - created) > 1000) return "time";
+        stamp > now || (agent ? stamp > created + 1000 : stamp < proof.start || Math.abs(stamp - created) > 1000)) return "time";
     if (omittedFrom !== undefined && i === first) {
       // Codex can freeze the next POST while CAM is still reading the old
-      // stream. Only the native user record can establish this ordering.
+      // stream. Use the injection time for queued mail, never the sender timestamp.
       const timing = proof.timing;
-      if (!timing || timing.opened < proof.start || Math.min(stamp, created) < timing.opened ||
+      if (!timing || timing.opened < proof.start || (agent ? created : Math.min(stamp, created)) < timing.opened ||
           !timing.done.slice(omittedFrom).every(t => t > Math.max(stamp, created) && t <= now)) return "output-order";
       if (item.status != null || item.output != null || item.tool_calls != null) return "item";
+    }
+    if (agent) {
+      if (statuses.size || i - first >= 32 || !agentText(item, meta)) return "agent";
+      agents ??= spawned(input, first);
+      const author = item.author as string;
+      if (!agents.has(author) || author.slice(0,author.lastIndexOf("/")) !== item.recipient) unbound.push(item);
+      continue;
     }
     if (item.role === "developer") {
       const status = nativeStatus(item, meta, created);
@@ -121,13 +169,15 @@ function nativeMessages(input: Item[], first: number, proof: Native, omittedFrom
     if (!(item.content as Item[]).some(p => p.type === "input_image" ||
         (typeof p.text === "string" && p.text.trim()))) return "empty";
   }
+  if (unbound.length && !recorded?.(unbound)) return "agent-route";
+  if (agents) return "agent-message";
   return statuses.has("sessions") ? "user-sessions" : statuses.has("clock") ? "user-clock" : "user-metadata";
 }
 
 // A response can be interrupted while Codex is processing a tool result.
 // The prefix must end at a matched pair, but its successor MUST end at a
-// fresh user message. Never accept another tool result as a steer.
-function prefixOf(input: Item[], window: number, results: Calls, prior?: Steer, imageKey?: ImageKey, nativeTurn?: string | null) {
+// fresh native delivery. Never accept another tool result as a steer.
+function prefixOf(input: Item[], window: number, results: Calls, prior?: Steer, imageKey?: ImageKey, nativeTurn?: string | null, recorded?: Recorded) {
   if (!input.length || input.length > 8192) return;
   const tail = input.at(-1)!;
   const direct = userText(tail);
@@ -149,7 +199,7 @@ function prefixOf(input: Item[], window: number, results: Calls, prior?: Steer, 
         tail.isError || (tail.status != null && tail.status !== "completed") ||
         at < 0 || !userAnchor(input[at]) || !input.slice(at + 1).some(x =>
           x.call_id === id && x.type === results.get(id) && (x.status == null || x.status === "completed"))) {
-      if (!turn || at < 0 || tail.call_id != null) return;
+      if (!turn || (at < 0 && tail.type !== "agent_message") || tail.call_id != null) return;
       nativeOnly = true;
     } else {
       lastCall = id;
@@ -163,7 +213,7 @@ function prefixOf(input: Item[], window: number, results: Calls, prior?: Steer, 
   const ids = new Set<string>();
   const hash = createHash("sha256");
   let matched = false;
-  let nativeMatch: "user-metadata" | "user-clock" | "user-sessions" | "user-before-output" | undefined;
+  let nativeMatch: "user-metadata" | "user-clock" | "user-sessions" | "user-before-output" | "agent-message" | undefined;
   let declined = prior && (window !== prior.window ? "window" : input.length <= prior.count ? "count" : "prefix");
   try {
     for (const [n, item] of input.entries()) {
@@ -182,13 +232,13 @@ function prefixOf(input: Item[], window: number, results: Calls, prior?: Steer, 
         const first = n + kept;
         const proof = prior.native;
         const suffix = !proof || proof.turn !== turn ? "turn" :
-          missing && (proof.timing?.done.length !== prior.outputs.length || input[first]?.role !== "user") ? "outputs" :
-          nativeMessages(input, first, proof, missing ? kept : undefined);
-        const native = suffix === "user-metadata" || suffix === "user-clock" || suffix === "user-sessions";
+          missing && (proof.timing?.done.length !== prior.outputs.length || (input[first]?.role !== "user" && input[first]?.type !== "agent_message")) ? "outputs" :
+          nativeMessages(input, first, proof, missing ? kept : undefined, recorded);
+        const native = suffix === "agent-message" || suffix === "user-metadata" || suffix === "user-clock" || suffix === "user-sessions";
         const single = !missing && !proof?.required && first + 1 === input.length &&
           (compactAgain || (direct && valid(tail.id) && freshUser(prior, tail.id)));
         matched = native || single;
-        if (native) nativeMatch = missing ? "user-before-output" : suffix;
+        if (native) nativeMatch = missing && suffix !== "agent-message" ? "user-before-output" : suffix;
         declined = matched ? undefined : suffix;
       }
       hash.update(JSON.stringify(item, (_k, v) => {
@@ -218,7 +268,7 @@ function outputKey(item: Item) {
 }
 
 export function toolHistory(input: unknown, thread?: string | null, header?: string | null,
-    prior?: Steer, imageKey?: ImageKey, nativeTurn?: string | null) {
+    prior?: Steer, imageKey?: ImageKey, nativeTurn?: string | null, recorded?: Recorded) {
   if (!Array.isArray(input)) return;
   const window = windowNumber(thread, header);
   let triggers = 0;
@@ -249,7 +299,7 @@ export function toolHistory(input: unknown, thread?: string | null, header?: str
   }
   const compacting = triggers === 1 && input.at(-1)?.type === "compaction_trigger";
   const steering = window !== undefined && !ambiguous && (!triggers || (compacting && prior?.afterCheckpoint)) && !pending.size
-    ? prefixOf(input, window, results, prior, imageKey, nativeTurn) : undefined;
+    ? prefixOf(input, window, results, prior, imageKey, nativeTurn, recorded) : undefined;
   return { seen, results, window, marker, ambiguous, compacting, triggers, steering };
 }
 
