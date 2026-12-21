@@ -2,7 +2,7 @@
 // The child fixture replaces only the outbound TLS handshake; no remote service or model is contacted.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, readdirSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -11,7 +11,7 @@ import type { Duplex } from "node:stream";
 import { buffer } from "node:stream/consumers";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { brotliCompressSync, deflateSync, gunzipSync, gzipSync, zstdCompressSync } from "node:zlib";
+import { zstdDecompressSync, brotliCompressSync, deflateSync, gunzipSync, gzipSync, zstdCompressSync } from "node:zlib";
 import { WsDecoder, wsFrame } from "../../plugin/src/core/engine/ws-frames.ts";
 import { writeSelection } from "../../plugin/src/core/selection.ts";
 import { readUsage } from "../../plugin/src/core/usage.ts";
@@ -981,4 +981,53 @@ test("a late reasoning item allows one native correction even with concurrent co
   assert.deepEqual((await Promise.all([send([next]),send([next]),send([next])])).sort(),[200,400,400]);
   assert.equal(await send([next]),400);
   assert.equal(accepted,2);
+});
+
+test("native text bytes pass unchanged until an image arrives, pinned images survive compaction",async t=>{
+  const bodies: Buffer[]=[];
+  const {root,port}=await fixture(t,async(req,res)=>{
+    bodies.push(await buffer(req));
+    res.writeHead(200,{"content-type":"text/event-stream"});
+    res.end('data: {"type":"response.created","response":{"id":"ok","status":"in_progress","output":[]}}\n\ndata: {"type":"response.completed","response":{"id":"ok","status":"completed","output":[]}}\n\n');
+  },0,[],0,true);
+  const dir=join(root,"selection"),at=new Date().toISOString();
+  const selection={threadId:THREAD,auto:true,autoSince:at,unchecked:{}};
+  writeSelection(selection,dir);
+  const user={type:"message",role:"user",id:"msg_a",content:[{type:"input_text",text:'Example {"type":"input_image"}'}]};
+  const file=startThread(join(root,"sessions"),THREAD,{source:"vscode"},0,turn("t1")+line("response_item",user));
+  const post=async(input:unknown[],turnId="t1",windowId=0,compressed=true)=>{
+    const raw=Buffer.from(JSON.stringify({input,stream:true,model:"m"},null,2)+"\n");
+    const body=compressed?zstdCompressSync(raw):raw;
+    const response=await fetch("http://127.0.0.1:"+port+"/backend-api/codex/responses",{
+      method:"POST",headers:{"content-type":"application/json",...(compressed?{"content-encoding":"zstd"}:{}),
+        "x-codex-window-id":THREAD+":"+windowId,"x-codex-turn-metadata":JSON.stringify({thread_id:THREAD,turn_id:turnId,turn_trigger:"composer"})},
+      body,signal:AbortSignal.timeout(5000)});
+    assert.equal(response.status,200);
+    await response.arrayBuffer();
+    return body;
+  };
+  const a=await post([user],"t1",0,false);
+  assert(bodies.at(-1)!.equals(a));
+  const call={type:"function_call",name:"view_image",call_id:"c",arguments:"{}"};
+  const b=await post([user,{...call,call_id:"t"},{type:"function_call_output",call_id:"t",output:"just text"}]);
+  assert(bodies.at(-1)!.equals(b));
+  const url="data:image/png;base64,"+blue.toString("base64");
+  const result={type:"function_call_output",call_id:"c",output:[{type:"input_image",image_url:url}]};
+  appendFileSync(file,line("response_item",call)+line("response_item",result));
+  await post([user,call,result]);
+  assert(zstdDecompressSync(bodies.at(-1)!).toString().includes(url));
+  const marker={type:"compaction",id:"cmp",encrypted_content:"opaque"};
+  appendFileSync(file,line("compacted",{message:"",replacement_history:[user,marker]})+turn("t2"));
+  writeSelection({...selection,pinned:{"function_call_output:c#0":{id:"IMG-001",at}}},dir);
+  await post([user,marker,{...user,id:"msg_b"}],"t2",1);
+  assert(zstdDecompressSync(bodies.at(-1)!).toString().includes(url));
+  await fetch("http://127.0.0.1:"+port+"/__cam/health").then(r=>r.text());
+  const logs=join(root,"proxy");
+  const entries=readdirSync(logs).filter(f=>f.endsWith(".jsonl")).flatMap(f=>readFileSync(join(logs,f),"utf8").trim()
+    .split("\n").map(l=>JSON.parse(l))).filter(e=>e.threadId===THREAD).sort((x,y)=>x.id-y.id);
+  assert.deepEqual(entries.map(e=>!!e.textPass),[true,true,false,false]);
+  assert(!entries[0].rewrite && !entries[1].rewrite);
+  assert.equal(entries[2].rewrite.images,1);
+  assert.deepEqual(entries[3].rewrite.compacted.resent,["IMG-001"]);
+  assert(entries.every(e=>e.status===200 && e.setupTrace.attempts===1));
 });
