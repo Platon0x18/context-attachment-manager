@@ -1,18 +1,130 @@
 import { Transform, type Readable } from "node:stream";
 import zlib from "node:zlib";
+import { createHash } from "node:crypto";
 
-// Only retain short IDs between requests. Never store arguments or results in the guard.
+// Only retain bounded fingerprints and short IDs between requests. Never store arguments or results in the guard.
 type Item = Record<string, unknown>;
 type Calls = Map<string, string>;
 const valid = (v: unknown): v is string => typeof v === "string" && /^[A-Za-z0-9_.:-]{1,256}$/.test(v);
 
-export function toolHistory(input: unknown) {
+type Marker = { id?: string; digest: string };
+type Checkpoint = { window: number; marker: Marker };
+
+// A window change alone says nothing about delivery. Keep a bounded in-memory
+// fingerprint of the opaque item. Codex may omit the item id on the next POST.
+function markerOf(item: Item): Marker | undefined {
+  const data = item.encrypted_content;
+  if (typeof data !== "string" || !data.length || data.length > 256 * 1024 ||
+      (item.id !== undefined && !valid(item.id)) ||
+      (item.status != null && item.status !== "completed")) return;
+  return { id: item.id as string | undefined, digest: createHash("sha256").update(data).digest("hex") };
+}
+
+function matches(a: Marker, b: Marker): boolean {
+  return a.digest === b.digest && (!a.id || !b.id || a.id === b.id);
+}
+
+function windowNumber(thread?: string | null, header?: string | null): number | undefined {
+  if (!valid(thread) || typeof header !== "string" || !header.startsWith(thread + ":")) return;
+  const n = header.slice(thread.length + 1);
+  if (/^(0|[1-9][0-9]{0,9})$/.test(n)) return Number(n);
+}
+
+// Codex 0.179 turn/steer closes a live response, then appends previously
+// emitted items and a fresh user message to the SAME turn. A changed body,
+// new ID, elapsed time or client close alone is never a continuation proof.
+type ImageKey = (part: object) => {contentId: string; mime: string | null} | undefined;
+type Prefix = { window: number; count: number; digest: string };
+type Steer = Prefix & { outputs: string[]; afterResult?: string };
+const userId = /^msg_[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+
+function userText(item?: Item) {
+  return !!item && item.type === "message" && item.role === "user" && valid(item.id) && userId.test(item.id) &&
+    item.call_id == null && Array.isArray(item.content) && item.content.length === 1 &&
+    item.content[0]?.type === "input_text" && typeof item.content[0].text === "string" && !!item.content[0].text.trim();
+}
+
+// A response can be interrupted while Codex is processing a tool result.
+// The prefix must end at a matched pair, but its successor MUST end at a
+// fresh user message. Never accept another tool result as a steer.
+function prefixOf(input: Item[], window: number, results: Calls, prior?: Steer, imageKey?: ImageKey) {
+  if (!input.length || input.length > 8192) return;
+  const tail = input.at(-1)!;
+  const direct = userText(tail);
+  let lastCall: string | undefined;
+  let resultId: string | undefined;
+  if (!direct) {
+    const id = tail.call_id;
+    if (!valid(id) || !results.has(id) || tail.type !== results.get(id) + "_output" ||
+        tail.isError || (tail.status != null && tail.status !== "completed")) return;
+    const at = input.findLastIndex(x => x.role === "user");
+    if (at < 0 || !userText(input[at]) || !input.slice(at + 1).some(x =>
+        x.call_id === id && x.type === results.get(id) && (x.status == null || x.status === "completed"))) return;
+    lastCall = id;
+    const tag = tail.type === "function_call_output" ? "fco_" : "ctco_";
+    if (valid(tail.id) && tail.id.startsWith(tag) && userId.test("msg_" + tail.id.slice(tag.length))) {
+      resultId = tail.id.slice(tag.length);
+    }
+  }
+  // Don't force deferred images to be read back from the rollout.
+  const ids = new Set<string>();
+  const hash = createHash("sha256");
+  let matched = false;
+  try {
+    for (const [n, item] of input.entries()) {
+      if (valid(item.id)) {
+        if (ids.has(item.id)) return;
+        ids.add(item.id);
+      }
+      if (direct && prior && n === prior.count && window === prior.window &&
+          (prior.outputs.length > 0 || (prior.afterResult && valid(tail.id) && tail.id.slice(4) > prior.afterResult)) &&
+          n + prior.outputs.length + 1 === input.length && hash.copy().digest("hex") === prior.digest) {
+        matched = prior.outputs.every((key, i) => outputKey(input[n+i]) === key);
+      }
+      hash.update(JSON.stringify(item, (_k, v) => {
+        if (!v || typeof v !== "object" || !Object.getOwnPropertyDescriptor(v, "image_url")?.get) return v;
+        const digest = imageKey?.(v);
+        if (!digest) throw Error("unverified image");
+        const copy = Object.create(null);
+        for (const key of Object.keys(v)) copy[key] = key === "image_url" ? [digest.mime,digest.contentId] : v[key];
+        return copy;
+      })).update("\n");
+    }
+  } catch { return; }
+  return { ids, lastCall, resultId, prefix: {window, count: input.length, digest: hash.digest("hex")}, matched: matched ? prior : undefined };
+}
+
+function outputKey(item: Item) {
+  if (!item || !valid(item.id) || item.call_id != null || (item.status != null && item.status !== "completed")) return;
+  if (item.type === "reasoning") {
+    const marker = markerOf(item);
+    if (marker) return "r:" + item.id + ":" + marker.digest;
+  }
+  if (item.type === "message" && item.role === "assistant" && item.phase === "commentary" &&
+      Array.isArray(item.content) && item.content.length === 1 && item.content[0]?.type === "output_text" &&
+      typeof item.content[0].text === "string" && item.content[0].text.length) {
+    return "m:" + item.id + ":" + createHash("sha256").update(item.content[0].text).digest("hex");
+  }
+}
+
+export function toolHistory(input: unknown, thread?: string | null, header?: string | null,
+    prior?: Steer, imageKey?: ImageKey) {
   if (!Array.isArray(input)) return;
+  const window = windowNumber(thread, header);
+  let triggers = 0;
+  let marker: Marker | undefined;
+  let ambiguous = false;
   const seen = new Set<string>();
   const pending = new Map<string,string>();
   const results = new Map<string,string>();
   for (const item of input) {
     if (!item || typeof item !== "object") return;
+    if (item.type === "compaction_trigger") triggers++;
+    if (window !== undefined && (item.type === "compaction" || item.type === "compaction_summary")) {
+      const next = markerOf(item);
+      if (marker || !next) ambiguous = true;
+      marker = next;
+    }
     const id = item.call_id;
     if (id === undefined) continue;
     if (!valid(id) || seen.size >= 8192) return;
@@ -25,11 +137,20 @@ export function toolHistory(input: unknown) {
     } else if (results.has(id) || pending.has(id)) return;
     seen.add(id);
   }
-  return { seen, results };
+  const compacting = triggers === 1 && input.at(-1)?.type === "compaction_trigger";
+  const steering = window !== undefined && !ambiguous && !triggers && !pending.size
+    ? prefixOf(input, window, results, prior, imageKey) : undefined;
+  return { seen, results, window, marker, ambiguous, compacting, triggers, steering };
 }
 
-export type Fence = { until: number; calls?: Calls };
+export type Fence = { until: number; calls?: Calls; toolWindow?: number; checkpoint?: Checkpoint; steer?: Steer };
 export function provesProgress(fence: Fence, history: ReturnType<typeof toolHistory>) {
+  if (fence.steer) return !fence.calls && !fence.checkpoint && history?.steering?.matched === fence.steer;
+  if (fence.checkpoint) {
+    const cp = fence.checkpoint;
+    return !fence.calls && !!history && history.triggers === 0 && !history.ambiguous && history.window === cp.window + 1 &&
+      !!history.marker && matches(cp.marker, history.marker);
+  }
   if (!history || !fence.calls?.size) return false;
   for (const [id, type] of fence.calls) if (history.results.get(id) !== type) return false;
   return true;
@@ -39,6 +160,42 @@ export function provesProgress(fence: Fence, history: ReturnType<typeof toolHist
 // cannot prove success. Bound individual events even for large streamed payloads.
 export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: (calls: Calls) => void, trace?: {proof?: string}, requireStart = false) {
   let completed = false;
+  let eligible = !!history?.steering;
+  let opened = false;
+  const outputs: string[] = [];
+  let added: {id: string; type: string} | undefined;
+  function observe(e: any) {
+    if (!e || typeof e.type !== "string" || e.error != null || e.response?.error != null ||
+        (e.response?.status != null && e.response.status !== "in_progress") ||
+        (e.response?.output != null && (!Array.isArray(e.response.output) || e.response.output.length))) {
+      eligible = false; return;
+    }
+    if (e.type === "response.created") {
+      opened = e.response?.status === "in_progress" && Array.isArray(e.response.output) && !e.response.output.length;
+      return;
+    }
+    if (!started || (e?.response_id != null && e.response_id !== started) ||
+        (e?.response?.id != null && e.response.id !== started)) { eligible = false; return; }
+    if (e.type === "response.output_item.added" || e.type === "response.output_item.done") {
+      const x = e.item;
+      if (!valid(x?.id) || history!.steering!.ids.has(x.id) || x.call_id != null ||
+          (x.type !== "reasoning" && !(x.type === "message" && x.role === "assistant"))) {
+        eligible = false; return;
+      }
+      if (e.type === "response.output_item.added") {
+        if (added || (x.status != null && x.status !== "in_progress")) eligible = false;
+        added = {id:x.id, type:x.type};
+      } else {
+        const key = outputKey(x);
+        if (!key || outputs.length >= 4 || (added && (added.id !== x.id || added.type !== x.type))) eligible = false;
+        else outputs.push(key);
+        added = undefined;
+      }
+      return;
+    }
+    if (e.item_id != null && e.item_id !== added?.id) eligible = false;
+    if (!/^response[.](?:in_progress|content_part[.](added|done)|output_text[.](delta|done)|reasoning_(?:summary|text|summary_part|summary_text)[.](?:delta|added|done))$/.test(e?.type)) eligible = false;
+  }
   let name = "", data = "", line = "";
   let overflow = false;
   const limit = 256 * 1024;
@@ -49,7 +206,17 @@ export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: 
   let itemResponseId: string | undefined;
   let conflict = false;
   const items: Calls = new Map();
+  let streamed: Marker | undefined, terminal: Marker | undefined;
+  let checkpoint: Checkpoint | undefined;
+  let ambiguous = false;
   function collect(calls: Calls, item: Item) {
+    if ((item?.type === "compaction" || item?.type === "compaction_summary") && history?.compacting) {
+      const marker = markerOf(item);
+      if (!marker || (calls === items ? streamed : terminal)) ambiguous = true;
+      else if (calls === items) streamed = marker;
+      else terminal = marker;
+      return;
+    }
     if (item?.type !== "function_call" && item?.type !== "custom_tool_call") return;
     const id = item.call_id;
     if (!valid(id) || history?.seen.has(id) || calls.has(id) || calls.size >= 32 ||
@@ -59,12 +226,30 @@ export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: 
   function dispatch() {
     if (completed) return;
     if (["response.failed","response.incomplete","error"].includes(name)) conflict = true;
-    if (name && !["response.created","response.output_item.done","response.completed"].includes(name)) return;
-    if (overflow) { conflict = true; return; }
-    if (!data) return;
+    const ignored = name && !["response.created","response.output_item.done","response.completed"].includes(name);
+    if (!overflow && !data && !name) return; // SSE heartbeat
+    if (ignored && !eligible) return;
+    if (overflow || !data) {
+      eligible = false;
+      if (overflow && !ignored) conflict = true;
+      return;
+    }
     let e;
-    try { e = JSON.parse(data); } catch { conflict = true; return; }
-    if (name && name !== e?.type) { conflict = true; return; }
+    try {
+      // Reassemble UTF-8 before fingerprinting commentary with non-ASCII text.
+      e = JSON.parse(eligible ? Buffer.from(data,"latin1").toString("utf8") : data);
+    } catch {
+      eligible = false;
+      if (!ignored) conflict = true;
+      return;
+    }
+    if (name && name !== e?.type) {
+      eligible = false;
+      if (!ignored) conflict = true;
+      return;
+    }
+    if (eligible) observe(e);
+    if (ignored) return;
     const response = e?.response;
     if (e?.type === "response.created") {
       if (created || (response !== undefined && (!response || typeof response !== "object" || Array.isArray(response))) ||
@@ -96,8 +281,19 @@ export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: 
     if (items.size && calls.size && (calls.size !== items.size ||
         [...items].some(([id,type])=>calls.get(id)!==type))) conflict = true;
     const unlinked = created && !started;
+    // Codex 0.179 appends one compaction_trigger and consumes exactly one
+    // output_item.done checkpoint followed by a successful response.completed.
+    if (history?.compacting && history.window !== undefined && !history.ambiguous &&
+        !ambiguous && streamed && !conflict && started && !items.size && !calls.size &&
+        (!terminal || matches(terminal, streamed))) {
+      const marker = { ...streamed, id: streamed.id ?? terminal?.id };
+      const old = history.marker;
+      if (!old || (old.digest !== marker.digest && (!old.id || old.id !== marker.id))) {
+        checkpoint = { window: history.window, marker };
+      }
+    }
     if (trace) trace.proof = !history ? "history" : conflict ? "conflict" : unlinked ? "no-proof" :
-      calls.size ? "terminal" : items.size ? "streamed" : "no-call";
+      calls.size ? "terminal" : items.size ? "streamed" : checkpoint ? "compaction" : "no-call";
     if (history && !conflict && !unlinked && (calls.size || items.size)) onTool(calls.size ? calls : items);
   }
   return {
@@ -121,6 +317,20 @@ export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: 
         start = end + 1;
       }
     },
+    // Only the downstream close handler may take this proof, never an
+    // upstream error, an encoded stream or an EOF without completion.
+    steer: (trustedTool = false): Steer | undefined => {
+      const state = history?.steering;
+      if (!eligible || !state || !started || completed || conflict || items.size || overflow || line || data || name) return;
+      if (outputs.length) return { ...state.prefix, outputs: outputs.slice() };
+      // A steer can beat the first completed item. Only the actual client
+      // closing a started stream after the previous verified tool can use
+      // this branch. The next POST must extend the entire immutable prefix
+      // by exactly one newer Codex user message. Ordinary replay is refused.
+      if (trustedTool && opened && state.lastCall && state.resultId)
+        return { ...state.prefix, outputs: [], afterResult: state.resultId };
+    },
+    checkpoint: () => completed && !conflict ? checkpoint : undefined,
     interrupted: () => !completed || conflict,
     invalidate: () => {
       conflict = true;

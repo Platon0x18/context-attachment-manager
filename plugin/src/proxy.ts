@@ -212,6 +212,9 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
   const network = networkPanel(root);
   const limitBytesH1 = stopReplay ? uploadLimit(root) : 0;
   const interrupted = new LruCache<Fence>(256);
+  // Completed plain SSE tool calls, scoped to the immediate next POST.
+  // Never cache an input body, user text, tool arguments or results.
+  const lastTools = new LruCache<Fence>(256);
   // Keep an extra entry only while this exact request is in flight.
   const activeBodies = new Set<string>();
   // Compare consecutive wire bodies only within a turn. No digest or key in logs.
@@ -521,6 +524,8 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     let history: ReturnType<typeof toolHistory>;
     let fence: Fence | undefined;
     let continuing = false;
+    let steering: (() => Fence["steer"]) | undefined;
+    let previousTool = false;
     let reserved: Fence | undefined;
     let activeBody: string | undefined;
     // Restore only if this request still owns the reservation.
@@ -545,7 +550,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
       if (!fence) fence = { until: 0 };
       // Start the full protection window at interruption, even on a slow upload.
       fence.until = performance.now() + 300_000;
-      if (calls) fence.calls = calls;
+      if (calls) { fence.calls = calls; fence.toolWindow = history?.window; }
       interrupted.set(turnKey, fence);
     };
     const peer = req.method === "POST" ? handoffPeer(route, req.headers) : null;
@@ -587,7 +592,10 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     let resolveSizes: ReturnType<typeof prepareClaudeImageSizes> | undefined;
     // Keep only the counters and image references needed when the response ends.
     const measure = (bytes: number | null, json: Json | null) => {
-      if (turnKey && !imageRequest) { history = toolHistory(json?.input); streaming = json?.stream === true; }
+      if (turnKey && !imageRequest) {
+        history = toolHistory(json?.input, identity.threadId, identity.windowId, activeFence()?.steer, part => knownImageDigest(part));
+        streaming = json?.stream === true;
+      }
       decodedBytes = bytes;
       if (bytes === null) return;
       try {
@@ -634,7 +642,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
       finish(code);
     };
     const initialFence = activeFence();
-    if (initialFence && !initialFence.calls) {
+    if (initialFence && !initialFence.calls && !initialFence.checkpoint && !initialFence.steer) {
       if (setupTrace) setupTrace.proof = "no-proof";
       req.resume();
       stop(false);
@@ -649,7 +657,15 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     const connecting = new AbortController();
     res.once("close", () => {
       if (!res.writableFinished) {
-        if (setupTrace?.stage === "dispatch" || setupTrace?.stage === "headers") rememberInterruption();
+        if (setupTrace?.stage === "dispatch" || setupTrace?.stage === "headers") {
+          const prior = activeFence();
+          const proof = !finished && (!prior || prior === fence) && steering?.();
+          rememberInterruption();
+          if (proof && fence && activeFence() === fence && !fence.calls && !fence.checkpoint) {
+            fence.steer = proof;
+            setupTrace.proof = proof.afterResult ? "steer-after-tool" : "steer-candidate";
+          }
+        }
         if (setupTrace?.stage === "connect" || setupTrace?.stage === "refused") restoreProof();
         connecting.abort();
         finish("client closed before the response ended");
@@ -747,15 +763,23 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
       }
       const prior = activeFence();
       if (prior) {
-        if (!provesProgress(prior, history)) {
+        if ((prior.steer && !streaming) || !provesProgress(prior, history)) {
           if (setupTrace) setupTrace.proof = "unmatched";
           stop(false);
           return;
         }
+        if (prior.steer) extra = { ...extra, continuation: "steer" };
         reserved = prior;
         continuing = true;
         fence = { until: performance.now() + 300_000 };
         interrupted.set(turnKey!, fence);
+      }
+      if (turnKey) {
+        const priorTools = prior?.calls ? prior : lastTools.get(turnKey);
+        const last = history?.steering?.lastCall;
+        previousTool = !!(last && priorTools && priorTools.until > performance.now() &&
+          priorTools.toolWindow === history?.window && priorTools.calls?.has(last) && provesProgress(priorTools, history));
+        lastTools.delete(turnKey);
       }
       if (key) {
         activeBody = key;
@@ -841,6 +865,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
         let encodedCalls: Fence["calls"];
         const events = !imageRequest && turnKey && status >= 200 && status < 300 && (declared || streaming)
           ? responseEvents(history, plain ? rememberInterruption : calls => { encodedCalls = calls; }, setupTrace, !declared) : null;
+        if (plain && streaming && status === 200 && events) steering = () => events.steer(previousTool);
         const wire = events && !plain ? inspectEncodedSSE(stream, coding, events, Number(headers["content-length"])) : stream;
         wire.on("data", (chunk: Buffer) => {
           if (plain) events?.push(chunk);
@@ -855,6 +880,16 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
             return;
           }
           if (encodedCalls && continuing && !res.destroyed) rememberInterruption(encodedCalls);
+          // Only the owner of a consumed proof may arm a single continuation.
+          // Wait for a clean EOF, including the decoder trailer when compressed.
+          const checkpoint = events?.checkpoint();
+          if (checkpoint && continuing && !res.destroyed && fence && !fence.calls && activeFence() === fence) {
+            fence.checkpoint = checkpoint;
+          }
+          if (events && plain && streaming && status === 200 && turnKey && fence?.calls &&
+              activeFence() === fence && !res.destroyed) {
+            lastTools.set(turnKey, { until: performance.now() + 300_000, calls: fence.calls, toolWindow: history?.window });
+          }
           if (events && !continuing && fence && turnKey && activeFence() === fence && !res.destroyed) {
             interrupted.delete(turnKey);
           }

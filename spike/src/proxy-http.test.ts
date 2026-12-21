@@ -495,11 +495,12 @@ for (const explicit of [true,false]) test("single-use continuation after abrupt 
 });
 
 // Keep the original wire bytes even if a gzip trailer is missing.
-function guardedResponse(port: number, turn: string, input: unknown[], path = "responses") {
+function guardedResponse(port: number, turn: string, input: unknown[], path = "responses", window?: number) {
   return new Promise<http.IncomingMessage>((resolve, reject) => {
     const req = http.request({
       hostname: "127.0.0.1", port, path: "/backend-api/codex/" + path, method: "POST",
       headers: { "content-type": "application/json",
+        ...(window === undefined ? {} : {"x-codex-window-id": THREAD+":"+window}),
         "x-codex-turn-metadata": JSON.stringify({ thread_id: THREAD, turn_id: turn }) },
       signal: AbortSignal.timeout(5000),
     }, resolve);
@@ -691,4 +692,141 @@ test("a clean tool response cannot clear another request's uncertain outcome in 
     assert.equal(JSON.parse(retry.text).error.code,"cam_outcome_unknown");
   }
   assert.equal(accepted,2);
+});
+
+for (const coding of ["plain","gzip","corrupt"]) test("guarded compaction and one successor: "+coding, async t => {
+  const first = {type:"function_call",call_id:"first",name:"update_plan",arguments:"{}"};
+  const result = {type:"function_call_output",call_id:"first",output:"ok"};
+  const checkpoint = {type:"compaction",id:"cmp_lab",encrypted_content:"opaque-example"};
+  const trigger = {type:"compaction_trigger"};
+  const compact = [first,result,trigger];
+  const accepted: string[] = [];
+  const sse = (type:string, data:object) => "data: "+JSON.stringify({type,...data})+"\n\n";
+  const {port} = await fixture(t, async (req,res) => {
+    const {input} = JSON.parse((await buffer(req)).toString());
+    const kind = !input.length?"tool":input.at(-1).type==="compaction_trigger"?"compact":"next";
+    accepted.push(kind);
+    const id = "resp_"+kind;
+    const body = sse("response.created",{response:{id,status:"in_progress"}}) +
+      (kind==="compact"?sse("response.output_item.done",{item:checkpoint}):"") +
+      sse("response.completed",{response:{id,status:"completed",output:kind==="tool"?[first]:[]}});
+    if(kind==="compact" && coding!=="plain"){
+      const bytes = gzipSync(body);
+      if(coding==="corrupt") bytes[bytes.length-4] ^= 1;
+      res.writeHead(200,{"content-type":"text/event-stream","content-encoding":"gzip"});
+      res.end(bytes);
+      return;
+    }
+    res.writeHead(200,{"content-type":"text/event-stream"});
+    if(kind==="tool") {
+      res.write(body);
+      setTimeout(()=>res.destroy(),60);
+    } else res.end(body);
+  },0,[],0,true);
+  async function send(input:unknown[], window:number) {
+    const r = await guardedResponse(port,"checkpoint",input,"responses",window);
+    await buffer(r);
+    return r.statusCode;
+  }
+  await assert.rejects(send([],0),/terminated|reset|aborted/i);
+  assert.equal(await send(compact,0),200);
+  assert.equal(await send(compact,0),400);
+  assert.equal(await send([checkpoint],0),400);
+  assert.equal(await send([checkpoint],2),400);
+  assert.equal(await send([{...checkpoint,encrypted_content:"wrong"}],1),400);
+  const outcomes = await Promise.all([send([checkpoint],1),send([checkpoint],1)]);
+  assert.deepEqual(outcomes.sort(),coding==="corrupt"?[400,400]:[200,400]);
+  assert.equal(await send([checkpoint],1),400);
+  assert.equal(await send(compact,0),400);
+  assert.deepEqual(accepted,coding==="corrupt"?["tool","compact"]:["tool","compact","next"]);
+});
+
+for (const kind of ["client","upstream","eof","tool","encoded"]) test("turn/steer HTTP "+kind, async t => {
+  const first={type:"message",role:"user",id:"msg_01a296ce-5969-7652-b2b8-28c709e273cf",content:[{type:"input_text",text:"initial"}]};
+  const next={...first,id:"msg_01a296ce-5a27-7d40-ba3a-afe54672a1eb",content:[{type:"input_text",text:"steer"}]};
+  const reason={type:"reasoning",id:"rs_test",encrypted_content:"synthetic"};
+  const progress=[first,reason,next];
+  const sse=(type:string,data:object)=>"data: "+JSON.stringify({type,...data})+"\n\n";
+  const opened=sse("response.created",{response:{id:"r"}});
+  const pending=opened+sse("response.output_item.done",{item:reason});
+  let accepted=0;
+  const gone=Promise.withResolvers<void>();
+  const {port}=await fixture(t,async(req,res)=>{
+    const input=JSON.parse((await buffer(req)).toString()).input;
+    accepted++;
+    if(accepted===1){
+      res.on("close",()=>gone.resolve());
+      res.writeHead(200,kind==="encoded"?{"content-encoding":"gzip"}:{});
+      res.write(kind==="encoded"?gzipSync(pending):pending+(kind==="tool"?
+        sse("response.output_item.added",{item:{id:"fc_1",type:"function_call",call_id:"call_1"}}):""));
+      if(kind==="upstream")setTimeout(()=>res.destroy(),60);
+      if(kind==="eof")res.end();
+      return;
+    }
+    assert.deepEqual(input,progress);
+    res.end(opened+sse("response.completed",{response:{id:"r",status:"completed",output:[]}}));
+  },0,[],0,true);
+  const send=async(input:unknown[],w=3)=>{
+    const r=await guardedResponse(port,"steering",input,"responses",w);
+    await buffer(r);
+    return r.statusCode;
+  };
+  const stream=await guardedResponse(port,"steering",[first],"responses",3);
+  if(kind==="upstream")await assert.rejects(buffer(stream));
+  else if(kind==="eof")await buffer(stream);
+  else {await new Promise<void>(resolve=>stream.once("data",()=>resolve()));stream.destroy();}
+  await bounded(gone.promise,"upstream did not close");
+  assert.equal(await send([first]),400);
+  assert.equal(await send([first,next]),400);
+  assert.equal(await send(progress,4),400);
+  assert.equal(await send([first,{...reason,id:"wrong"},next]),400);
+  assert.deepEqual((await Promise.all([send(progress),send(progress),send(progress)])).sort(),
+    kind==="client"?[200,400,400]:[400,400,400]);
+  assert.equal(await send(progress),400);
+  assert.equal(await send([first]),400);
+  assert.equal(accepted,kind==="client"?2:1);
+});
+
+for(const variant of ["verified","unknown","wrong-call","early-eof","changed-window"]) test("post-tool steer gate: "+variant,async t=>{
+  const first={type:"message",role:"user",id:"msg_01a296ce-5969-7652-b2b8-28c709e273cf",content:[{type:"input_text",text:"start"}]};
+  const next={...first,id:"msg_01a296ce-5a27-7d40-ba3a-afe54672a1eb",content:[{type:"input_text",text:"new"}]};
+  const call={type:"custom_tool_call",name:"exec",call_id:"call1",status:"completed"};
+  const out={type:"custom_tool_call_output",call_id:"call1",id:"ctco_01a296ce-5970-7352-a2b8-28c709e273cf",output:"lab"};
+  const old=[first,call,out], progress=[...old,next];
+  const sse=(type:string,data:object)=>"data: "+JSON.stringify({type,...data})+"\n\n";
+  const opened=sse("response.created",{response:{id:"r",status:"in_progress",output:[]}});
+  const end=(output:unknown[])=>sse("response.completed",{response:{id:"r",status:"completed",output}});
+  const gone=Promise.withResolvers<void>();
+  let accepted=0;
+  const {port}=await fixture(t,async(req,res)=>{
+    const {input}=JSON.parse((await buffer(req)).toString());
+    accepted++;
+    res.writeHead(200,{"content-type":"text/event-stream"});
+    if(input.length===1){
+      res.end(opened+end(variant==="unknown"?[]:[variant==="wrong-call"?{...call,call_id:"bad"}:call]));
+    }else if(input.length===3){
+      res.on("close",()=>gone.resolve());
+      res.write(opened);
+      if(variant==="early-eof")res.end();
+    }else {
+      assert.deepEqual(input,progress);
+      res.end(opened+end([]));
+    }
+  },0,[],0,true);
+  const send=async(input:unknown[],w=3)=>{
+    const r=await guardedResponse(port,"steerAfterTool",input,"responses",w);
+    await buffer(r);
+    return r.statusCode;
+  };
+  assert.equal(await send([first],variant==="changed-window"?2:3),200);
+  const r=await guardedResponse(port,"steerAfterTool",old,"responses",3);
+  if(variant==="early-eof")await buffer(r);
+  else {await new Promise<void>(resolve=>r.once("data",()=>resolve()));r.destroy();}
+  await bounded(gone.promise,"request still open");
+  for(const probe of [old,[first,call,{...out,output:"other"},next],[...old,first]])assert.equal(await send(probe),400);
+  assert.equal(await send(progress,4),400);
+  const race=await Promise.all([send(progress),send(progress),send(progress)]);
+  assert.deepEqual(race.sort(),variant==="verified"?[200,400,400]:[400,400,400]);
+  assert.equal(await send(progress),400);
+  assert.equal(accepted,variant==="verified"?3:2);
 });

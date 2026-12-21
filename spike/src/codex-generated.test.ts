@@ -6,7 +6,8 @@ import { appendFileSync, mkdirSync, mkdtempDisposableSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { rewriteCodexInput } from "../../plugin/src/adapters/codex/engine.ts";
+import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
+import { rewriteBody, rewriteCodexInput } from "../../plugin/src/adapters/codex/engine.ts";
 import type { Access } from "../../plugin/src/adapters/codex/generated.ts";
 import { findImages } from "../../plugin/src/adapters/protocols/openai-responses/images.ts";
 import { addCodexCompacted } from "../../plugin/src/adapters/protocols/openai-responses/rewrite.ts";
@@ -76,7 +77,7 @@ function task(t: TestContext, items: Json[], meta: Json = {}, disabled: string[]
     return { output, sent: findImages(output).length, report,
       ids: report.replaced.map((r: Json) => r.id), noteAt: output.findIndex(i => i.role === "developer" && i.content[0].text === autoNote("en")) };
   }
-  return { select, send, access, add: (more: Json[]) => appendFileSync(file, more.map(record).join("")),
+  return { root: scratch.path, select, send, access, add: (more: Json[]) => appendFileSync(file, more.map(record).join("")),
     compact: (boundary = marker) => appendFileSync(file, line("compacted", { replacement_history: [user, boundary] })) };
 }
 
@@ -337,4 +338,202 @@ test("a second compaction during active generation cannot resurrect a group reti
   assert.deepEqual(next.report.compacted?.resent, ["IMG-002"]);
   assert.deepEqual(s.send([user, marker]).output, early.output);
   assert.deepEqual(s.send([user, second], { available: false }).report.compacted?.resent, ["IMG-001", "IMG-002"]);
+});
+
+function experimental(t: TestContext, n: string | null = "3", fetch = true, disabled: string[] = [], count = 6) {
+  const bytes = Array.from({ length: count }, (_, i) => png(16, 16, () => [11 + i, 23, 41]));
+  if (count === 8) bytes[2] = big;
+  const jobs: Record<number, Job[]> = { 1: [view] };
+  if (fetch) jobs[2] = [{ input: 'await tools.cam_view_image({ids:["IMG-001"]})',
+    output: [text("[Image IMG-001 fetched original | unnamed]"), image(red)] }];
+  bytes.forEach((data, i) => {
+    jobs[i + 3] = [{ input: "await makeVariant()", output: [
+      text("Generated images are saved to the local directory as /synthetic/gen-" + i + ".png by default"), image(data)] }];
+  });
+  const trace = sequence(count + 2, jobs);
+  const s = task(t, trace, {}, disabled);
+  const dir = join(s.root, "generated_images", s.access.threadId);
+  mkdirSync(dir, { recursive: true });
+  const save = (i: number, b: Buffer) => writeFileSync(join(dir, "gen-" + i + ".png"), b);
+  bytes.forEach((b, i) => save(i, b));
+  mkdirSync(join(s.root, "visual"), { recursive: true });
+  if (n != null) writeFileSync(join(s.root, "visual", s.access.threadId + ".keep"), n);
+  return { ...s, trace, bytes, save, run: (input = trace, options: Json = {}) => s.send(input, null, options) };
+}
+
+test("visual window: opt in locally, require a verified fetch and preserve the latest 3 or 5", t => {
+  for (const off of [experimental(t, null), experimental(t, "1"), experimental(t, "3", false),
+    experimental(t, "3", true, ["codex-attachment-manager@local"])]) {
+    const got = off.run(off.trace, { keep: 3, visualWindow: 3 });
+    assert.equal(got.report.visualWindow, undefined);
+    assert.deepEqual(got.ids, []);
+  }
+  const s = experimental(t);
+  const next = s.run();
+  assert.deepEqual(next.ids, ["IMG-002", "IMG-003", "IMG-004"]);
+  assert.deepEqual(s.run().output, next.output);
+  assert.deepEqual(experimental(t, "5").run().ids, ["IMG-002"]);
+  assert.equal(next.report.visualWindow.omitted, 3);
+  assert.equal(JSON.stringify(next.report.visualWindow).includes("gen-"), false);
+  assert.deepEqual(s.run(s.trace, { tools: [] }).ids, []);
+  assert.deepEqual(s.run(s.trace, { previous_response_id: "prev" }).ids, []);
+  assert.deepEqual(s.run(s.trace, { tool_choice: "none" }).ids, []);
+  s.select("manual");
+  assert.deepEqual(s.run().ids, []);
+});
+
+test("visual window: mismatched file, mixed output and pinned result stay full size", t => {
+  const s = experimental(t);
+  s.save(0, s.bytes[1]);
+  assert.deepEqual(s.run().ids, ["IMG-003", "IMG-004"]);
+  const row = s.trace[8];
+  const withRemote = s.trace.with(8, { ...row, output: [...row.output, { type: "input_image", image_url: "https://example.invalid/reference" }] });
+  assert.deepEqual(s.run(withRemote).ids, ["IMG-004"]);
+  const key = findImages(s.trace).find(r => r.name === "gen-2.png")!.key;
+  writeSelection({ threadId: s.access.threadId, auto: true, autoSince: at, autoAt: at,
+    pinned: { [key]: { id: "IMG-004", at } }, unchecked: {} }, s.root);
+  assert.deepEqual(s.run(withRemote).ids, []);
+});
+
+test("visual window: after compaction only selected originals are restored, exact recall works", t => {
+  const s = experimental(t);
+  s.compact();
+  const got = s.run([user, marker]);
+  assert.equal(got.report.visualWindow.omitted, 3);
+  assert.deepEqual(got.report.compacted.resent, ["IMG-001", "IMG-005", "IMG-006", "IMG-007"]);
+  const more = sequence(1, { 1: [{ input: 'await tools.cam_view_image({ids:["IMG-002"]})',
+    output: [text("[Image IMG-002 fetched original | unnamed]"), image(s.bytes[0])] }] })
+    .slice(1).map(x => ({ ...x, call_id: "recall" }));
+  s.add(more);
+  const recalled = s.run([user, marker, ...more]);
+  const digest = findImages(s.trace).find(r => r.name === "gen-0.png")!.contentId;
+  assert.equal(findImages(recalled.output).filter(ref => ref.contentId === digest).length, 1);
+  assert.equal(recalled.report.compacted.resent.includes("IMG-002"), false);
+});
+
+test("visual window: soft cap works on entire tool batches, never the most recent five", t => {
+  const s = experimental(t, "3", true, [], 0);
+  const jobs: Record<number, Job[]> = {};
+  for (let i = 1; i <= 6; i++) jobs[i] = [{ input: "inspect()", output: [image(big), image(big)] }];
+  const extra = sequence(6, jobs).slice(1).map(x => ({ ...x, call_id: "pair-" + x.call_id }));
+  s.add(extra);
+  const got = s.run([...s.trace, ...extra]);
+  const plan = got.report.visualWindow;
+  assert.ok(plan.estimatedBefore > plan.softBytes);
+  assert.ok(plan.omitted > 0 && plan.omitted <= 6);
+  assert.equal(plan.omitted % 2, 0);
+  assert.ok(plan.estimatedAfter <= plan.softBytes);
+  assert.ok(plan.details.filter((d: Json) => d.reason === "recent").length >= 5);
+});
+
+test("visual window: zstd Responses body keeps original PNGs, including a multi-chunk source", t => {
+  const s = experimental(t, "3", true, [], 8);
+  const z = (items: Json[]) => {
+    const wire = zstdCompressSync(Buffer.from(JSON.stringify({ input: items, stream: true, tools })));
+    const { body, report } = rewriteBody(wire, "zstd", s.access.threadId, join(s.root, "sessions"),
+      s.root, s.access.turnId);
+    const result = JSON.parse(zstdDecompressSync(body).toString("utf8"));
+    const sent = findImages(result.input).map(r => r.contentId);
+    assert.equal(report.visualWindow.omitted, 5);
+    assert.equal(report.encodedAfter, body.length);
+    assert.ok(body.length < wire.length);
+    return sent;
+  };
+  const before = findImages(s.trace).map(ref => ref.contentId);
+  const sent = z(s.trace);
+  assert.deepEqual(sent, [...before.slice(0, 2), ...before.slice(-3)]);
+  assert.deepEqual(z(s.trace), sent);
+  assert.deepEqual(findImages(s.trace).map(r => r.contentId), before);
+});
+
+function recalledSet(t: TestContext, count=6, parallel=false) {
+  const pictures=Array.from({length:count},(_,i)=>png(16,16,()=>[i+1,35,61]));
+  const name=(i:number)=>"IMG-"+String(i+1).padStart(3,"0");
+  const prior={type:"message",role:"user",id:"old",content:pictures.map(image)};
+  const fetch=(i:number)=>({input:'await tools.cam_view_image({ids:["'+name(i)+'"]})',
+    output:[text("[Image "+name(i)+" fetched original | unnamed]"),image(pictures[i])]});
+  const jobs:Record<number,Job[]>={};
+  if(parallel)jobs[1]=pictures.map((_,i)=>fetch(i));
+  else pictures.forEach((_,i)=>jobs[i+1]=[fetch(i)]);
+  const trace=sequence(parallel?1:count,jobs);
+  const s=task(t,trace,{},[],prior);
+  const write=(pinned:Record<string,{id:string;at:string}>={})=>writeSelection({
+    threadId:s.access.threadId,auto:true,autoSince:at,autoAt:at,pinned,unchecked:{}},s.root);
+  write();
+  mkdirSync(join(s.root,"visual"));
+  const config=join(s.root,"visual",s.access.threadId+".keep");
+  writeFileSync(config,"3");
+  const input=[prior,...trace];
+  const run=(items=input)=>s.send(items,null);
+  const step=(id:string,job:Job)=>sequence(1,{1:[job]}).slice(1).map(row=>({...row,call_id:id}));
+  const compare=(output:Json[])=>findImages(output).map(ref=>findImages([prior]).findIndex(x=>x.contentId===ref.contentId));
+  return {...s,input,pictures,run,compare,step,fetch,write,config};
+}
+
+test("visual window: use latest three distinct verified recalls, refresh a repeated id, preserve earlier snapshots",t=>{
+  const s=recalledSet(t,25);
+  const old=s.run();
+  assert.deepEqual(s.compare(old.output),[22,23,24]);
+  assert.equal(old.report.visualWindow.recall.omitted,22);
+  const again=s.step("again",s.fetch(0));s.add(again);
+  const next=s.run([...s.input,...again]);
+  assert.deepEqual(s.compare(next.output),[23,24,0]);
+  assert.equal(next.report.visualWindow.recall.omitted,23);
+  assert.deepEqual(s.run().output,old.output);
+  assert.equal(next.report.sentImageHashes.length,3);
+  assert.deepEqual(s.compare(s.run(s.input.slice(0,8)).output),[0,1,2]);
+  writeFileSync(s.config,"5");
+  assert.deepEqual(s.compare(s.run().output),[20,21,22,23,24]);
+});
+test("visual window: fresh parallel fetches are delivered intact before retirement and can be requested again",t=>{
+  const s=recalledSet(t,6,true);
+  assert.deepEqual(s.compare(s.run().output),[0,1,2,3,4,5]);
+  const after=s.step("consumed",render);s.add(after);
+  assert.deepEqual(s.compare(s.run([...s.input,...after]).output),[3,4,5]);
+  const more=s.step("refetch",s.fetch(1));s.add(more);
+  assert.deepEqual(s.compare(s.run([...s.input,...after,...more]).output),[4,5,1]);
+});
+test("visual window: pinned originals, manual mode, missing tool and mismatched bytes remain available",t=>{
+  const s=recalledSet(t);
+  const key=findImages([s.input[0]])[0].key;
+  s.write({[key]:{id:"IMG-001",at}});
+  assert(s.compare(s.run().output).includes(0));
+  s.write();
+  const wrong=s.input.with(3,{...s.input[3],output:[s.input[3].output[0],image(blue)]});
+  assert(s.compare(s.run(wrong).output).includes(-1));
+  const no=s.send(s.input,null,{tools:[]});
+  assert.equal(no.report.visualWindow,undefined);
+  assert.equal(no.sent,6);
+  s.select("manual");
+  assert.equal(s.run().report.visualWindow,undefined);
+  writeFileSync(s.config,"0");
+  s.write();assert.equal(s.run().sent,6);
+});
+test("visual window: compaction does not resurrect stale recalls, exact re-fetch still works",t=>{
+  const s=recalledSet(t);
+  s.compact();
+  const after=s.run([user,marker]);
+  assert.deepEqual(after.report.compacted.resent,["IMG-004","IMG-005","IMG-006"]);
+  assert.equal(after.report.visualWindow.recall.skippedRestores,3);
+  assert.equal(after.sent,3);
+  const more=s.step("refetch",s.fetch(0));s.add(more);
+  const next=s.run([user,marker,...more]);
+  assert.deepEqual(next.report.compacted.resent,["IMG-005","IMG-006"]);
+  assert.deepEqual(s.compare(next.output).sort(),[0,4,5]);
+  assert.deepEqual(s.run([user,marker]).output,after.output);
+});
+test("visual window: recall retirement never evicts the three latest actual generated PNGs",t=>{
+  const s=experimental(t);
+  let trail=[...s.trace];
+  for(let i=0;i<5;i++){
+    const id="IMG-"+String(i+2).padStart(3,"0");
+    const extra=sequence(1,{1:[{input:'await tools.cam_view_image({ids:["'+id+'"]})',
+      output:[text("[Image "+id+" fetched original | unnamed]"),image(s.bytes[i])]}]})
+      .slice(1).map(x=>({...x,call_id:"r"+i}));
+    s.add(extra);trail.push(...extra);
+  }
+  const got=s.run(trail);
+  assert.equal(got.report.visualWindow.recall.omitted,3);
+  const refs=findImages(got.output);
+  for(const im of findImages(s.trace).slice(-3))assert(refs.some(x=>x.key===im.key&&x.contentId===im.contentId));
 });

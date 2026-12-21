@@ -86,3 +86,182 @@ test("a missing creation ID permits clean EOF but cannot prove a disconnected to
     assert.ok(scan(event("response.created", {response:{id}}) + item + end).interrupted);
   }
 });
+
+const trigger = {type:"compaction_trigger"};
+const marker = {type:"compaction", id:"cmp_1", encrypted_content:"synthetic-opaque-A"};
+const compactDone = (x:object) => event("response.output_item.done",{item:x});
+const frame = start + compactDone(marker) + end;
+const historyFor = (input:unknown[], n=0) => toolHistory(input,"lab","lab:"+n);
+function readCheckpoint(text:string, input:unknown[]=[trigger], split=0) {
+  const stream = responseEvents(historyFor(input),()=>{});
+  stream.push(Buffer.from(text.slice(0,split)));
+  stream.push(Buffer.from(text.slice(split)));
+  return stream.checkpoint();
+}
+test("complete compaction proves only the exact next window and item", () => {
+  const checkpoint = readCheckpoint(frame);
+  assert.ok(checkpoint);
+  const fence = {until:1, checkpoint};
+  assert.equal(JSON.stringify(fence).includes(marker.encrypted_content), false);
+  for (const id of [marker.id,undefined]) {
+    assert.ok(provesProgress(fence,historyFor([{...marker,id}],1)));
+  }
+  for (const candidate of [
+    historyFor([marker],0),historyFor([marker],2),historyFor([],1),
+    historyFor([marker,marker],1),historyFor([marker,trigger],1),
+    historyFor([{...marker, id:"wrong"}],1),historyFor([{...marker, encrypted_content:"changed"}],1),
+    historyFor([{type:"compaction",id:marker.id}],1),toolHistory([marker]),
+    toolHistory([marker],"lab","other:1"),toolHistory([marker],"lab","lab:01"),
+  ]) assert.ok(!provesProgress(fence,candidate));
+  assert.ok(!provesProgress({until:1},historyFor([marker],1)));
+  assert.ok(!readCheckpoint(frame,[marker,trigger]));
+  assert.ok(!readCheckpoint(frame,[trigger,trigger]));
+  assert.ok(!readCheckpoint(frame,[trigger,{type:"message"}]));
+  assert.ok(!readCheckpoint(frame,[]));
+});
+test("compaction needs an unambiguous framed checkpoint and matching completion", () => {
+  const final = (output:unknown[]) => event("response.completed",{response:{id:"r",status:"completed",output}});
+  assert.ok(readCheckpoint(start+compactDone(marker)+final([marker])));
+  assert.ok(readCheckpoint(start+compactDone({...marker,type:"compaction_summary"})+end));
+  for(const text of [start+end, start+final([marker]), compactDone(marker)+end,
+    event("response.created",{response:{}})+compactDone(marker)+end,
+    start+compactDone(marker)+end.replace('"r"','"other"'),
+    start+compactDone(marker)+final([{...marker,id:"wrong"}]),
+    start+compactDone(marker)+final([{...marker,encrypted_content:"other"}]),
+    start+compactDone(marker)+compactDone(marker)+end,
+    start+compactDone({...marker,encrypted_content:""})+end,
+    start+compactDone({...marker,encrypted_content:"x".repeat(300000)})+end,
+    start+item+compactDone(marker)+end,
+    start+compactDone(marker)+event("response.failed",{})+end,
+    start+compactDone(marker)+end.replace('"completed"','"incomplete"')
+  ]) assert.ok(!readCheckpoint(text));
+  for(let i=0; i<=frame.length; i++){
+    assert.ok(readCheckpoint(frame,[trigger],i));
+    if(i<frame.length) assert.ok(!readCheckpoint(frame.slice(0,i)));
+  }
+});
+test("large opaque checkpoint is bounded and a corrupt trailer revokes it", () => {
+  const large = {...marker,encrypted_content:"test".repeat(26174)};
+  const evt = responseEvents(historyFor([trigger]),()=>{});
+  const text = start+compactDone(large)+end;
+  for(let i=0; i<text.length; i+=4093) evt.push(Buffer.from(text.slice(i,i+4093)));
+  const checkpoint = evt.checkpoint();
+  assert.ok(checkpoint);
+  assert.ok(provesProgress({until:1,checkpoint},historyFor([large],1)));
+  evt.invalidate();
+  assert.ok(!evt.checkpoint());
+});
+
+const firstUser = {type:"message",id:"msg_01a296ce-5969-7652-b2b8-28c709e273cf",role:"user",
+  content:[{type:"input_text",text:"Start test."}]};
+const steeringUser = {...firstUser,id:"msg_01a296ce-5a27-7d40-ba3a-afe54672a1eb",content:[{type:"input_text",text:"New instruction."}]};
+const reason = {type:"reasoning",id:"rs_new",encrypted_content:"test-reasoning"};
+const comment = {type:"message",id:"msg_comment",role:"assistant",phase:"commentary",status:"completed",
+  content:[{type:"output_text",text:"Проверяю"}]};
+const added = (x:object) => event("response.output_item.added",{item:x});
+const steerStart = start + ": ping\n\n" + compactDone(reason) + added({...comment,status:"in_progress"});
+function pending(text:string, input:unknown[]=[firstUser],split=0) {
+  const ev = responseEvents(historyFor(input),()=>{});
+  const bytes = Buffer.from(text);
+  ev.push(bytes.subarray(0,split));
+  ev.push(bytes.subarray(split));
+  return ev.steer();
+}
+
+test("turn/steer: input prefix, fresh user item and every completed response item are required",()=>{
+  const steer = pending(steerStart);
+  assert.ok(steer);
+  assert.ok(!JSON.stringify(steer).includes("test-reasoning"));
+  assert.ok(!JSON.stringify(steer).includes("Start test."));
+  const ok = (input:unknown[],w=0) => provesProgress({until:1,steer},toolHistory(input,"lab","lab:"+w,steer));
+  const fresh = [firstUser,reason,steeringUser];
+  assert.ok(ok(fresh));
+  assert.ok(!ok(fresh,1));
+  for (const candidate of [[firstUser],[firstUser,steeringUser],[firstUser,reason],[reason,steeringUser],
+    [firstUser,reason,firstUser],[firstUser,reason,{...steeringUser,id:"other"}],
+    [firstUser,reason,{...steeringUser,content:[]}],[firstUser,reason,{...steeringUser,role:"developer"}],
+    [{...firstUser,content:steeringUser.content},reason,steeringUser],
+    [firstUser,{...reason,id:"rs_other"},steeringUser],
+    [firstUser,{...reason,encrypted_content:"changed"},steeringUser],
+    [firstUser,reason,call,result,steeringUser],[firstUser,reason,trigger,steeringUser],
+    [firstUser,reason,comment,steeringUser],[...fresh,steeringUser]]) assert.ok(!ok(candidate));
+  assert.ok(!provesProgress({until:1,steer:{...steer}},toolHistory(fresh,"lab","lab:0",steer)));
+});
+
+test("turn/steer: missing proof, terminal events, errors and any tool activity keep the guard closed",()=>{
+  for(const stream of [start, start+added(comment), compactDone(reason), steerStart+end,
+    steerStart+event("response.failed",{}), steerStart+event("response.incomplete",{}),
+    steerStart+event("response.function_call_arguments.delta",{}),
+    steerStart+event("error",{}),steerStart+event("response.in_progress",{response:{error:{}}}),
+    steerStart+event("response.output_text.delta",{item_id:"wrong",delta:"x"}),start+added(call)+compactDone(reason),
+    start+compactDone(reason)+added({type:"image_generation_call",id:"ig_1"}),
+    start+compactDone(reason)+item, start+compactDone({...reason,encrypted_content:""}),
+    start+event("response.output_item.done",{item:reason,response_id:"other"}),
+    start+compactDone(reason)+"data: {", start+compactDone(reason)+event("unknown",{}),
+    start+compactDone(reason)+event("response.output_text.delta",{delta:"x".repeat(300000)}),
+    start+compactDone(reason)+start, start+added(comment)+compactDone(reason)]) assert.equal(pending(stream),undefined);
+  for(const input of [[reason,firstUser],[call,firstUser],[firstUser,trigger],[trigger,firstUser],[]]) {
+    assert.equal(pending(steerStart,input),undefined);
+  }
+});
+
+test("turn/steer: every split of a UTF-8 commentary frame and two linked response items",()=>{
+  const text=steerStart+compactDone(comment);
+  for(let i=0;i<=Buffer.byteLength(text);i++){
+    const steer=pending(text,[firstUser],i);
+    assert.ok(steer);
+    const match=(seq:object[])=>provesProgress({until:1,steer},toolHistory([firstUser,...seq,steeringUser],"lab","lab:0",steer));
+    assert.ok(match([reason,comment]));
+    assert.ok(!match([reason]));
+    assert.ok(!match([comment,reason]));
+    assert.ok(!match([reason,{...comment,content:[{type:"output_text",text:"other"}]}]));
+  }
+});
+
+test("turn/steer: 375 items and 85 deferred images stay lazy and content-bound",()=>{
+  let reads=0;
+  const input=Array.from({length:374},(_,i)=>({type:"message",role:"developer",content:i<85?
+    [{type:"input_image",get image_url(){reads++;throw Error("must stay lazy");}}]:[]}));
+  const original=[...input,firstUser];
+  const key=()=>({contentId:"one",mime:"image/png"});
+  const events=responseEvents(toolHistory(original,"lab","lab:3",undefined,key),()=>{});
+  events.push(Buffer.from(steerStart));
+  const steer=events.steer();
+  assert.ok(steer);
+  const next=[...original,reason,steeringUser];
+  assert.ok(provesProgress({until:1,steer},toolHistory(next,"lab","lab:3",steer,key)));
+  assert.ok(!provesProgress({until:1,steer},toolHistory(next,"lab","lab:3",steer,()=>({...key(),contentId:"other"}))));
+  assert.equal(reads,0);
+});
+
+const labOutputId="01a296ce-5970-7352-a2b8-28c709e273cf";
+const opened=event("response.created",{response:{id:"resp_lab",status:"in_progress",output:[]}});
+for(const type of ["function_call","custom_tool_call"]) test("turn/steer after a matched "+type+" output",()=>{
+  const c={type,call_id:"lab",status:"completed"};
+  const o={type:type+"_output",call_id:"lab",id:(type==="function_call"?"fco_":"ctco_")+labOutputId,output:"test result"};
+  const prefix=[firstUser,c,o];
+  const history=historyFor(prefix);
+  const proof=(body:string, trusted:boolean)=>{
+    const stream=responseEvents(history,()=>{});
+    stream.push(Buffer.from(body));
+    return stream.steer(trusted);
+  };
+  const anchor=proof(steerStart,false);
+  assert.ok(anchor);
+  assert.ok(provesProgress({until:1,steer:anchor},toolHistory([...prefix,reason,steeringUser],"lab","lab:0",anchor)));
+  assert.ok(!provesProgress({until:1,steer:anchor},toolHistory([...prefix,steeringUser],"lab","lab:0",anchor)));
+  assert.equal(proof(opened,false),undefined);
+  const steer=proof(opened,true);
+  assert.ok(steer);
+  assert.ok(!JSON.stringify(steer).includes("test result"));
+  const match=(next:unknown[],win=0)=>provesProgress({until:1,steer},toolHistory(next,"lab","lab:"+win,steer));
+  assert.ok(match([...prefix,steeringUser]));
+  assert.ok(!match([...prefix,steeringUser],1));
+  for(const next of [prefix,[...prefix,firstUser],[...prefix,reason,steeringUser],[...prefix,call,result],
+    [firstUser,c,{...o,output:"different"},steeringUser],[firstUser,c,o,{...steeringUser,id:"msg_01999999-5970-7352-a2b8-28c709e273cf"}],
+    [...prefix,{...steeringUser,role:"assistant"}],[...prefix,trigger,steeringUser],[firstUser,steeringUser]]) assert.ok(!match(next));
+  for(const frame of ["",start,opened+end,opened+added(call),opened+item,opened+event("error",{}),opened+event("response.failed",{}),
+    opened+event("response.output_item.added",{item:{type:"image_generation_call",id:"ig_1"}}),opened+"data: {"]) assert.ok(!proof(frame,true));
+  for(const bad of [[firstUser,o],[firstUser,c],[firstUser,c,{...o,isError:true}],[firstUser,c,{...o,status:"in_progress"}],
+    [firstUser,c,o,o],[firstUser,c,{...o,output:null}],[firstUser,c,{...o,call_id:"other"}],[c,o]])assert.ok(!pending(steerStart,bad));
+});

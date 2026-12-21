@@ -1,6 +1,10 @@
 // Same-turn generated images, evaluated against one verified request prefix.
 // A regular HTTP request cannot establish a live, thread-specific MCP connection.
 // Until a host supplies that evidence, the engine keeps its current selection.
+import { createHash } from "node:crypto";
+import { constants, lstatSync, openSync, fstatSync, readFileSync, readSync, closeSync } from "node:fs";
+import { join } from "node:path";
+import { THREAD_ID } from "../../core/selection.ts";
 import type { ThreadIndex, IndexedImage } from "./thread-index.ts";
 import { verifiedImages } from "./thread-index.ts";
 import { isUserThread } from "./binding.ts";
@@ -270,4 +274,228 @@ export function generatedOmissions(index: ThreadIndex, meta: Json | null, json: 
   }
   for (; next <= unlocked; next += w) check(next);
   return plan;
+}
+
+// Local, per-thread opt-in for full HTTP inputs only. This is a separate,
+// conservative policy, not a way to grant the embedding host's Access.
+export function windowSetting(dir: string, thread: string): 3 | 5 | undefined {
+  if (!THREAD_ID.test(thread)) return;
+  try {
+    const path = join(dir, "visual", thread + ".keep");
+    const s = lstatSync(path, { throwIfNoEntry: false });
+    if (!s?.isFile() || s.size > 8) return;
+    const n = readFileSync(path, "utf8").trim();
+    if (n === "3" || n === "5") return n === "3" ? 3 : 5;
+  } catch { /* no verified opt-in */ }
+}
+
+// A generated-image hint alone can be printed by arbitrary JS. Require the
+// same bytes in the thread's saved PNG and the verified rollout. Never use
+// an input-supplied directory, follow a symlink, or decode a full image here.
+const matchesOnDisk = new Map<string, string>();
+function savedPng(sessions: string, thread: string, im: IndexedImage): boolean {
+  if (!THREAD_ID.test(thread) || im.mime !== "image/png" || !im.name ||
+      !/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,239}\.png$/.test(im.name)) return false;
+  const root = join(sessions, "..", "generated_images");
+  const dir = join(root, thread);
+  const path = join(dir, im.name);
+  try {
+    if (!lstatSync(root).isDirectory() || !lstatSync(dir).isDirectory()) return false;
+    const info = lstatSync(path, { bigint: true });
+    if (!info.isFile() || info.nlink !== 1n || !info.size || info.size > 64n * 1024n ** 2n ||
+        4 * Math.ceil(Number(info.size) / 3) !== im.base64Chars) return false;
+    const stamp = (s: typeof info) => [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(":");
+    const key = stamp(info);
+    if (matchesOnDisk.get(key) === im.contentId) return true;
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      if (stamp(fstatSync(fd, { bigint: true })) !== key) return false;
+      const hash = createHash("sha256");
+      const buf = Buffer.allocUnsafe(48 * 1024); // divisible by 3, no intermediate padding
+      for (let left = Number(info.size); left > 0;) {
+        const n = Math.min(left, buf.length);
+        if (readSync(fd, buf, 0, n, null) !== n) return false;
+        hash.update(buf.toString("base64", 0, n));
+        left -= n;
+      }
+      if (hash.digest("hex") !== im.contentId || stamp(fstatSync(fd, { bigint: true })) !== key) return false;
+      if (matchesOnDisk.size >= 256) matchesOnDisk.clear();
+      matchesOnDisk.set(key, im.contentId);
+      return true;
+    } finally { closeSync(fd); }
+  } catch { return false; }
+}
+
+const softBytes = 16 * 1024 ** 2;
+const sizeOf = (im: ImageRef) => Math.ceil(im.base64Chars * 3 / 4);
+
+// Fetches have occurrence keys but no independent IMG number. Treat them
+// separately from generated originals. Never make a recent generation lose
+// its slot because the model retrieved a reference. Preserve every member
+// of the newest fetch batch until a later model action has consumed it.
+function recallWindow(index: ThreadIndex, input: Json[], current: number, keep: number,
+    pinned: Record<string, unknown>, active: Map<string, ImageRef>, byId: Map<string, IndexedImage>,
+    originals: ReturnType<typeof verifiedImages>) {
+  const retired = new Map<string, string>();
+  const compacted = new Set<string>();
+  const details: {id:string; reason:string}[] = [];
+  const lastAction = input.findLastIndex(row => call(row) || row?.role === "assistant");
+  const refs = findImages(index.items!);
+  const latest = new Set<string>();
+  const seen = new Set<string>();
+  const counts = new Map<string, number>();
+  const blocked = new Set<string>();
+  for (const ref of refs) counts.set(ref.key, (counts.get(ref.key) ?? 0) + 1);
+  for (let n = refs.length - 1; n >= 0; n--) {
+    const saved = refs[n], copy = index.copies.get(saved.key);
+    if (!copy || copy.turn !== current) continue;
+    const id = copy.of, src = byId.get(id), live = active.get(saved.key);
+    const out = index.items![saved.item], row = live ? input[live.item] : out;
+    // A stale or mixed label, a second occurrence with the same key, a
+    // re-encoding or a provider-side reference is never discarded.
+    if (!src || copy.alias || counts.get(saved.key) !== 1 || (!live && !copy.compacted) ||
+        saved.item < index.requestTurn!.start || !out?.call_id || !result(out) ||
+        row?.type !== out.type || row.call_id !== out.call_id ||
+        [out,row].some(x => x.isError || (x.status && x.status !== "completed")) ||
+        [saved,live ?? saved].some(r => r.fetchedId !== id || !r.replaceable || !r.base64Chars ||
+          r.part === null || r.contentId !== src.contentId || r.mime !== src.mime || r.base64Chars !== src.base64Chars)) {
+      blocked.add(id);
+      continue;
+    }
+    const duplicate = seen.has(id);
+    seen.add(id);
+    if (!duplicate && latest.size < keep) latest.add(id);
+    let reason: string;
+    if (Object.hasOwn(pinned,src.key) || Object.hasOwn(pinned,copy.key)) reason = "pin";
+    else if (live && live.item > lastAction) reason = "fresh";
+    else if (!duplicate && latest.has(id)) reason = "recent";
+    else if (!originals.available(src)) reason = "unverified";
+    else {
+      reason = duplicate ? "repeat" : "olderRecall";
+      if (live) retired.set(copy.key,id);
+      else compacted.add(copy.key);
+    }
+    if (details.length < 96) details.push({id,reason});
+    if (reason === "pin" || (!live && reason !== "olderRecall" && reason !== "repeat")) blocked.add(id);
+  }
+  // A compacted source can still be required by another retained occurrence.
+  const skip = new Set<string>();
+  for (const key of compacted) {
+    const id = index.copies.get(key)!.of;
+    if (!blocked.has(id)) skip.add(id);
+  }
+  return { retired, skip, details: details.reverse() };
+}
+
+// Plan on a snapshot. Commit omissions only after all safeguards pass.
+// Never split a parallel result group or touch provider file ids, an edit,
+// a pin, a fresh fetch, a user upload or a view for exact comparison.
+export function planWindow(index: ThreadIndex, meta: Json | null, json: Json, current: number,
+  turnId: string, pinned: Record<string, unknown>, keep: 3 | 5, sessions: string,
+  request: ImageRef[], omitted: Set<string>, resends: IndexedImage[]) {
+  const { items, requestTurn: turn, threadId } = index;
+  if (!items || !turn?.disabled || index.requestAmbiguous || !THREAD_ID.test(threadId) ||
+      index.turnNumbers.get(turnId) !== current || meta?.id !== threadId ||
+      !["cli", "vscode"].includes(meta.source) || !isUserThread(meta) ||
+      turn.disabled.some(id => id.split("@")[0] === "codex-attachment-manager") ||
+      json.previous_response_id != null || !canFetch(json)) return;
+
+  if (!Array.isArray(json.input)) return;
+  const active = new Map<string, ImageRef>();
+  for (const ref of request) {
+    if (active.has(ref.key)) return;
+    active.set(ref.key, ref);
+  }
+  const byId = new Map(index.images.map(im => [im.id, im]));
+  const recalled = new Set<string>();
+  const liveRecall = new Set<string>();
+  // A tool declaration is not evidence that CAM fetched anything. Require a
+  // recorded successful retrieval on this turn, also across a matched marker.
+  for (const copy of index.copies.values()) {
+    if (copy.turn !== current || copy.alias) continue;
+    const source = byId.get(copy.of), ref = active.get(copy.key);
+    if (source && (ref ? ref.fetchedId === copy.of && ref.contentId === source.contentId &&
+        ref.mime === source.mime : copy.compacted && index.compaction)) {
+      recalled.add(copy.of);
+      if (ref) liveRecall.add(copy.of);
+    }
+  }
+  if (!recalled.size) return;
+
+  const visible = new Map([...active].filter(([key]) => !omitted.has(key)));
+  for (const im of resends) visible.set(im.key, im);
+  const pool = index.images.filter(im => im.turn === current && im.item >= turn.start && visible.has(im.key));
+  const originals = verifiedImages(index);
+  const recall = recallWindow(index, json.input, current, keep, pinned, active, byId, originals);
+  const bytesBefore = [...visible.values()].reduce((n, im) => n + sizeOf(im), 0);
+  let remaining = bytesBefore;
+  const removed = new Set<string>();
+  const reason = new Map<string, string>();
+  const counts = new Map<number, number>();
+  for (const im of pool) counts.set(im.item, 1 + (counts.get(im.item) ?? 0));
+  const protect = (im: IndexedImage) => {
+    if (Object.hasOwn(pinned, im.key)) return "pin";
+    if ((recalled.has(im.id) && !liveRecall.has(im.id)) || index.copies.has(im.key)) return "recall";
+    if (im.kind !== "generated" && im.kind !== "tool") return "reference";
+    const ref = visible.get(im.key)!;
+    if (ref.contentId !== im.contentId || ref.kind !== im.kind || ref.mime !== im.mime ||
+        !ref.replaceable || !im.replaceable || !im.width || !im.height || !im.base64Chars ||
+        im.base64Chars !== ref.base64Chars || im.part === null) return "unverified";
+    const out = items[im.item];
+    const live = active.has(im.key) ? json.input[ref.item] : out;
+    if (!result(out) || out.type !== live?.type || !out.call_id || out.call_id !== live.call_id ||
+        [out, live].some(row => row.isError || (row.status && row.status !== "completed") ||
+          imageCount(row) !== counts.get(im.item) || (im.kind === "generated" && imageCount(row) !== 1))) return "mixed";
+    return "";
+  };
+  // Consecutive outputs can belong to a single parallel action. If one
+  // member is unaccounted for (copy, provider id, mixed output), retain all.
+  const groups = new Map<number, IndexedImage[]>();
+  const groupAt = new Map<number, number>();
+  const blocked = new Set<number>();
+  let group = 0;
+  for (let i = turn.start; i < items.length; i++) {
+    const row = items[i];
+    if (!result(row)) { group = i + 1; continue; }
+    if (imageCount(row) !== (counts.get(i) ?? 0)) blocked.add(group);
+    groupAt.set(i, group);
+  }
+  for (const im of pool) {
+    const at = groupAt.get(im.item);
+    if (at === undefined || blocked.has(at)) continue;
+    if (!groups.has(at)) groups.set(at, []);
+    groups.get(at)!.push(im);
+  }
+  const minGen = new Set(pool.filter(im => im.kind === "generated").slice(-keep));
+  const minTool = new Set(pool.filter(im => im.kind === "tool").slice(-5));
+  const groupsOf = [...groups.values()];
+  for (const im of pool) reason.set(im.key, protect(im) || "kept");
+  for (const kind of ["generated", "tool"]) {
+    for (const g of groupsOf) {
+      if (!g.every(im => im.kind === kind && reason.get(im.key) === "kept")) continue;
+      const retain = (why: string) => { for (const im of g) reason.set(im.key, why); };
+      if (g.some(im => minGen.has(im) || minTool.has(im))) { retain("recent"); continue; }
+      if (kind === "tool" && remaining <= softBytes) { retain("withinBudget"); continue; }
+      if (!g.every(im => (kind !== "generated" || savedPng(sessions, threadId, im)) &&
+          originals.available(im))) { retain("unverified"); continue; }
+      retain(kind === "tool" ? "overBudget" : "olderGeneration");
+      for (const im of g) { removed.add(im.key); remaining -= sizeOf(im); }
+    }
+  }
+  // Adjust bytes only for slots actually removed. Compacted references
+  // that are independently visible remain in the ordinary selection.
+  let skipped = 0;
+  for (const ref of request) if (recall.retired.has(ref.key) && visible.has(ref.key)) {
+    remaining -= sizeOf(ref);
+  }
+  for (const im of resends) if (recall.skip.has(im.id) && omitted.has(im.key)) {
+    remaining -= sizeOf(im);
+    skipped++;
+  }
+  const report = { keep, softBytes, estimatedBefore: bytesBefore, estimatedAfter: remaining,
+    overBudget: remaining > softBytes, omitted: removed.size + recall.retired.size + skipped,
+    recall: { omitted: recall.retired.size, skippedRestores: skipped, details: recall.details },
+    details: pool.slice(-96).map(im => ({ id: im.id, bytes: sizeOf(im), reason: reason.get(im.key) })),
+    unlisted: Math.max(0, pool.length - 96) };
+  return { removed, report, copies: recall.retired, skipRestore: recall.skip };
 }
