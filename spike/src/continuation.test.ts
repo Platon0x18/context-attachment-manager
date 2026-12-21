@@ -317,3 +317,37 @@ test("only a verified compacted window with matching completed outputs can compa
     [...full,trigger],[firstUser,{...marker,encrypted_content:"other"},reason,trigger],
     [...prefix,{...reason,id:"other"},trigger]])assert.ok(!ok(seq));
 });
+
+test("native interrupted stream: verify the entire suffix even without a complete event",()=>{
+  const turn="01960000-0001-7002-8000-aabbccddeeff";
+  const time=Date.now()-50;
+  const message=(ms:number)=>({...clientUser(ms),internal_chat_message_metadata_passthrough:{
+    turn_id:turn,create_time:ms/1000,content_item_metadata:[{provenance:{type:"user"}}]}});
+  const a=message(time),b=message(time+1),m=a.internal_chat_message_metadata_passthrough;
+  const prefix=[firstUser,{type:"message",role:"developer",content:[]}];
+  const state=toolHistory(prefix,"lab","lab:0",undefined,undefined,turn);
+  const proof=(s:string)=>{
+    const ev=responseEvents(state,()=>assert.fail());
+    ev.push(Buffer.from(s));
+    return ev.native(time-1);
+  };
+  for(const s of ["",": heartbeat\n\n",opened,opened+"data: {",opened+added({...comment,status:"in_progress"})]){
+    const steer=proof(s);
+    assert.ok(steer?.native?.required);
+    const check=(input:unknown[],win=0,id=turn)=>provesProgress({until:1,steer},toolHistory(input,"lab","lab:"+win,steer,undefined,id));
+    assert.ok(check([...prefix,a]));
+    assert.ok(check([...prefix,a,b]));
+    assert.ok(!check([...prefix,a],1));
+    assert.ok(!check([...prefix,a],0,"other"));
+    for(const tail of [[],[firstUser],[a,a],[message(time-100)],[message(time+100000)],[a,call,result],
+      [a,{...b,role:"developer"}],[trigger],[clientUser(time)],[{...a,content:[]}],[{...a,content:[{type:"input_text",text:" "}]}],
+      [{...a,internal_chat_message_metadata_passthrough:{...m,turn_id:"other"}}],
+      [{...a,internal_chat_message_metadata_passthrough:{...m,create_time:0}}],
+      [{...a,internal_chat_message_metadata_passthrough:{...m,content_item_metadata:[{provenance:{type:"system"}}]}}]])
+      assert.ok(!check([...prefix,...tail]));
+    assert.ok(!check([firstUser,{...prefix[1],content:["different"]},a]));
+  }
+  for(const s of [opened+compactDone(call),opened+end,opened+event("response.failed",{}),opened+event("error",{}),
+    opened+added({type:"image_generation_call",id:"gen"}),opened+event("response.in_progress",{response:{error:{}}})])
+    assert.equal(proof(s),undefined);
+});

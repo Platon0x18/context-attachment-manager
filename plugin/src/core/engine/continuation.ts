@@ -35,7 +35,8 @@ function windowNumber(thread?: string | null, header?: string | null): number | 
 // new ID, elapsed time or client close alone is never a continuation proof.
 type ImageKey = (part: object) => {contentId: string; mime: string | null} | undefined;
 type Prefix = { window: number; count: number; digest: string };
-type Steer = Prefix & { outputs: string[]; afterResult?: string; since?: number; afterCheckpoint?: boolean };
+type Native = { turn: string; start: number; required: boolean };
+type Steer = Prefix & { native?: Native; outputs: string[]; afterResult?: string; since?: number; afterCheckpoint?: boolean };
 const userId = /^msg_[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
 function userText(item?: Item) {
@@ -62,10 +63,35 @@ function userAnchor(item?: Item) {
     item.content.length > 0 && item.content.every(p => p?.type === "input_text" || p?.type === "input_image"));
 }
 
+// With OpenAI wire metadata the successor itself can prove the user
+// intervened. Codex may close before response.created, between SSE bytes,
+// or enqueue several inputs together. Require the same local turn, a new
+// UUIDv7 and client timestamp per item, and explicit user provenance.
+// Never accept a replacement input, a tool result, or a new ID alone.
+function nativeMessages(input: Item[], first: number, proof: Native) {
+  if (first >= input.length || input.length - first > 32) return false;
+  const now = Date.now();
+  for (let i = first; i < input.length; i++) {
+    const item = input[i];
+    if (!userAnchor(item) || !valid(item.id)) return false;
+    const meta = item.internal_chat_message_metadata_passthrough as Item | undefined;
+    if (!meta || meta.turn_id !== proof.turn || typeof meta.create_time !== "number") return false;
+    const created = Math.floor(meta.create_time * 1000);
+    const stamp = Number.parseInt(item.id.slice(4,12) + item.id.slice(13,17),16);
+    if (!Number.isSafeInteger(created) || created < proof.start || created > now ||
+        stamp < proof.start || stamp > now || Math.abs(stamp - created) > 1000) return false;
+    const parts = meta.content_item_metadata;
+    if (!Array.isArray(parts) || !parts.length || !parts.every(p => p?.provenance?.type === "user")) return false;
+    if (!(item.content as Item[]).some(p => p.type === "input_image" ||
+        (typeof p.text === "string" && p.text.trim()))) return false;
+  }
+  return true;
+}
+
 // A response can be interrupted while Codex is processing a tool result.
 // The prefix must end at a matched pair, but its successor MUST end at a
 // fresh user message. Never accept another tool result as a steer.
-function prefixOf(input: Item[], window: number, results: Calls, prior?: Steer, imageKey?: ImageKey) {
+function prefixOf(input: Item[], window: number, results: Calls, prior?: Steer, imageKey?: ImageKey, nativeTurn?: string | null) {
   if (!input.length || input.length > 8192) return;
   const tail = input.at(-1)!;
   const direct = userText(tail);
@@ -76,25 +102,32 @@ function prefixOf(input: Item[], window: number, results: Calls, prior?: Steer, 
   // echoed outputs and exactly one bare trigger can authorize this hop.
   const compactAgain = prior?.afterCheckpoint && prior.outputs.length > 0 &&
     tail.type === "compaction_trigger" && Object.keys(tail).length === 1;
+  const turn = valid(nativeTurn) && userId.test("msg_" + nativeTurn) ? nativeTurn : undefined;
+  let nativeOnly = false;
   let lastCall: string | undefined;
   let resultId: string | undefined;
   if (!userAnchor(tail) && !configuration && !afterCheckpoint && !compactAgain) {
     const id = tail.call_id;
-    if (!valid(id) || !results.has(id) || tail.type !== results.get(id) + "_output" ||
-        tail.isError || (tail.status != null && tail.status !== "completed")) return;
     const at = input.findLastIndex(x => x.role === "user");
-    if (at < 0 || !userAnchor(input[at]) || !input.slice(at + 1).some(x =>
-        x.call_id === id && x.type === results.get(id) && (x.status == null || x.status === "completed"))) return;
-    lastCall = id;
-    const tag = tail.type === "function_call_output" ? "fco_" : "ctco_";
-    if (valid(tail.id) && tail.id.startsWith(tag) && userId.test("msg_" + tail.id.slice(tag.length))) {
-      resultId = tail.id.slice(tag.length);
+    if (!valid(id) || !results.has(id) || tail.type !== results.get(id) + "_output" ||
+        tail.isError || (tail.status != null && tail.status !== "completed") ||
+        at < 0 || !userAnchor(input[at]) || !input.slice(at + 1).some(x =>
+          x.call_id === id && x.type === results.get(id) && (x.status == null || x.status === "completed"))) {
+      if (!turn || at < 0 || tail.call_id != null) return;
+      nativeOnly = true;
+    } else {
+      lastCall = id;
+      const tag = tail.type === "function_call_output" ? "fco_" : "ctco_";
+      if (valid(tail.id) && tail.id.startsWith(tag) && userId.test("msg_" + tail.id.slice(tag.length))) {
+        resultId = tail.id.slice(tag.length);
+      }
     }
   }
   // Don't force deferred images to be read back from the rollout.
   const ids = new Set<string>();
   const hash = createHash("sha256");
   let matched = false;
+  let nativeMatch = false;
   try {
     for (const [n, item] of input.entries()) {
       if (valid(item.id)) {
@@ -102,9 +135,13 @@ function prefixOf(input: Item[], window: number, results: Calls, prior?: Steer, 
         ids.add(item.id);
       }
       if (prior && n === prior.count && window === prior.window &&
-          (compactAgain || (direct && valid(tail.id) && freshUser(prior, tail.id))) &&
-          n + prior.outputs.length + 1 === input.length && hash.copy().digest("hex") === prior.digest) {
-        matched = prior.outputs.every((key, i) => outputKey(input[n+i]) === key);
+          hash.copy().digest("hex") === prior.digest) {
+        const first = n + prior.outputs.length;
+        const native = prior.native && prior.native.turn === turn && nativeMessages(input, first, prior.native);
+        const single = !prior.native?.required && first + 1 === input.length &&
+          (compactAgain || (direct && valid(tail.id) && freshUser(prior, tail.id)));
+        matched = !!(native || single) && prior.outputs.every((key, i) => outputKey(input[n+i]) === key);
+        nativeMatch = matched && !!native;
       }
       hash.update(JSON.stringify(item, (_k, v) => {
         if (!v || typeof v !== "object" || !Object.getOwnPropertyDescriptor(v, "image_url")?.get) return v;
@@ -116,7 +153,7 @@ function prefixOf(input: Item[], window: number, results: Calls, prior?: Steer, 
       })).update("\n");
     }
   } catch { return; }
-  return { ids, lastCall, resultId, afterCheckpoint, prefix: {window, count: input.length, digest: hash.digest("hex")}, matched: matched ? prior : undefined };
+  return { ids, turn, nativeMatch, nativeOnly, lastCall, resultId, afterCheckpoint, prefix: {window, count: input.length, digest: hash.digest("hex")}, matched: matched ? prior : undefined };
 }
 
 function outputKey(item: Item) {
@@ -133,7 +170,7 @@ function outputKey(item: Item) {
 }
 
 export function toolHistory(input: unknown, thread?: string | null, header?: string | null,
-    prior?: Steer, imageKey?: ImageKey) {
+    prior?: Steer, imageKey?: ImageKey, nativeTurn?: string | null) {
   if (!Array.isArray(input)) return;
   const window = windowNumber(thread, header);
   let triggers = 0;
@@ -164,7 +201,7 @@ export function toolHistory(input: unknown, thread?: string | null, header?: str
   }
   const compacting = triggers === 1 && input.at(-1)?.type === "compaction_trigger";
   const steering = window !== undefined && !ambiguous && (!triggers || (compacting && prior?.afterCheckpoint)) && !pending.size
-    ? prefixOf(input, window, results, prior, imageKey) : undefined;
+    ? prefixOf(input, window, results, prior, imageKey, nativeTurn) : undefined;
   return { seen, results, window, marker, ambiguous, compacting, triggers, steering };
 }
 
@@ -181,11 +218,20 @@ export function provesProgress(fence: Fence, history: ReturnType<typeof toolHist
   return true;
 }
 
+export function nativeSteer(history: ReturnType<typeof toolHistory>, start: number,
+    ordinary?: Steer, outputs: string[] = []): Steer | undefined {
+  const state = history?.steering;
+  if (!state?.turn || history?.triggers) return ordinary;
+  const base = ordinary ?? { ...state.prefix, outputs: outputs.slice() };
+  return { ...base, native: { turn: state.turn, start, required: !ordinary } };
+}
+
 // Codex can stop reading as soon as a complete SSE event arrives. HTTP close alone
 // cannot prove success. Bound individual events even for large streamed payloads.
 export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: (calls: Calls) => void, trace?: {proof?: string}, requireStart = false) {
   let completed = false;
   let eligible = !!history?.steering;
+  let disallowNative = false;
   let opened = false;
   const outputs: string[] = [];
   let added: {id: string; type: string} | undefined;
@@ -271,7 +317,7 @@ export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: 
     if (["response.failed","response.incomplete","error"].includes(name)) conflict = true;
     const ignored = name && !["response.created","response.output_item.done","response.completed"].includes(name);
     if (!overflow && !data && !name) return; // SSE heartbeat
-    if (ignored && !eligible) return;
+    if (ignored && !eligible && !history?.steering?.turn) return;
     if (overflow || !data) {
       eligible = false;
       if (overflow && !ignored) conflict = true;
@@ -291,6 +337,13 @@ export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: 
       if (!ignored) conflict = true;
       return;
     }
+    // A native user suffix cannot substitute for a completed tool,
+    // ambiguous hosted work, or a provider-declared failure.
+    if (e?.error != null || e?.response?.error != null ||
+        (e?.response?.status != null && e.response.status !== "in_progress") ||
+        (e?.type === "response.output_item.done" && !["message","reasoning"].includes(e.item?.type)) ||
+        (e?.type === "response.output_item.added" &&
+          !["message","reasoning","function_call","custom_tool_call"].includes(e.item?.type))) disallowNative = true;
     if (eligible) observe(e);
     if (ignored) return;
     const response = e?.response;
@@ -364,7 +417,7 @@ export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: 
     // upstream error, an encoded stream or an EOF without completion.
     steer: (trustedTool = false, since?: number, trustedCheckpoint = false): Steer | undefined => {
       const state = history?.steering;
-      if (!eligible || !state || !started || completed || conflict || items.size || overflow || line || data || name) return;
+      if (!eligible || !state || state.nativeOnly || !started || completed || conflict || items.size || overflow || line || data || name) return;
       if (history?.compacting || (state.afterCheckpoint && !trustedCheckpoint)) return;
       if (pendingCall || state.afterCheckpoint || (!outputs.length && !state.lastCall)) {
         if (!opened || since === undefined || (state.lastCall && !trustedTool)) return;
@@ -377,6 +430,12 @@ export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: 
       // by exactly one newer Codex user message. Ordinary replay is refused.
       if (trustedTool && opened && state.lastCall && state.resultId)
         return { ...state.prefix, outputs: [], afterResult: state.resultId };
+    },
+    // A clean downstream cancellation may happen without a complete
+    // event. Do not promote partial SSE to a successful response.
+    native: (start: number, ordinary?: Steer): Steer | undefined => {
+      if (completed || conflict || disallowNative || items.size || overflow || history?.compacting) return ordinary;
+      return nativeSteer(history, start, ordinary, outputs);
     },
     checkpoint: () => completed && !conflict ? checkpoint : undefined,
     interrupted: () => !completed || conflict,

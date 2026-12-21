@@ -27,6 +27,10 @@ async function trial(mode,port){
   const seen=[],calls=[];
   const dynamicTools=[{type:"function",name:"lab_check",description:"Return a local test result",inputSchema:{type:"object",properties:{},additionalProperties:false},deferLoading:false}];
   const pre=mode.includes("after")?1:0;
+  const series=mode.includes("series");
+  const schedule=["draft","tool","early","opened","draft","before","tool","fragment","batch","draft","tool","opened","early","draft","end"];
+  const queued=[];
+  const idsSeen=new Set();
   const withTool=mode.endsWith("-tool");
   const native=mode.includes("native");
   const compact=mode.includes("compact");
@@ -67,6 +71,57 @@ async function trial(mode,port){
         const first=seen[pre]??seen[0];
         console.log("post",n,"window",req.headers["x-codex-window-id"],"inputs",input.length,
           "prefix",isDeepStrictEqual(first,input.slice(0,first.length)),"extra",JSON.stringify(input.slice(n===1?-3:first.length)).slice(0,950));
+      }
+      if(series){
+        const phase=schedule[index-1];
+        assert(phase);
+        const prev=seen.at(-2)??[];
+        assert(isDeepStrictEqual(input.slice(0,prev.length),prev));
+        if(index>1){
+          const tail=input.slice(prev.length);
+          const users=tail.filter(x=>x.role==="user");
+          if(process.env.DETAIL)console.log("tail",JSON.stringify(tail).slice(0,850));
+          assert.deepEqual(users.map(x=>x.content[0].text),queued.splice(0));
+          for(const u of users){
+            assert(!idsSeen.has(u.id));idsSeen.add(u.id);
+            assert.equal(u.internal_chat_message_metadata_passthrough.turn_id,turnId);
+          }
+          if(schedule[index-2]==="tool")assert.equal(tail.at(-1).call_id,"call_lab_"+(index-1));
+        }
+        let seq=0;
+        const emit=(type,meta)=>res.write("event: "+type+"\ndata: "+JSON.stringify({type,sequence_number:seq++,...meta})+"\n\n");
+        const r={id:"resp_lab_"+index,object:"response",status:"in_progress",output:[]};
+        if(phase!=="before"&&phase!=="batch"){
+          res.writeHead(200,{"connection":"close"});
+          if(phase==="early")res.write(": ping\n\n");
+          else emit("response.created",{response:r});
+        }
+        if(phase==="tool"||phase==="end"){
+          const item=phase==="tool"?{type:"function_call",id:"fc_lab_"+index,call_id:"call_lab_"+index,name:"lab_check",arguments:"{}",status:"completed"}:
+            {type:"message",id:"msg_done",role:"assistant",status:"completed",phase:"final_answer",content:[{type:"output_text",text:"CAM_STEER_OK",annotations:[]}]};
+          emit("response.output_item.added",{output_index:0,item:{...item,status:"in_progress",...(phase==="tool"?{arguments:""}:{content:[]})}});
+          emit("response.output_item.done",{output_index:0,item});
+          emit("response.completed",{response:{...r,status:"completed",output:[item]}});
+          res.end();return;
+        }
+        if(phase==="draft"){
+          const rs={type:"reasoning",id:"rs_"+index,summary:[],encrypted_content:"synthetic-"+index};
+          emit("response.output_item.done",{output_index:0,item:rs});
+          const id="ctc_"+index;
+          emit("response.output_item.added",{output_index:1,item:{id,type:"custom_tool_call",call_id:"call_draft_"+index,status:"in_progress",name:"lab_check",input:""}});
+          emit("response.custom_tool_call_input.delta",{item_id:id,output_index:1,delta:"{"});
+        }
+        if(phase==="fragment")res.write('event: response.output_text.delta\ndata: {"type":"response.output_');
+        await wait(100);
+        const batch=phase==="batch"?3:1;
+        await Promise.all(Array.from({length:batch},(_,i)=>{
+          const msg="STEER_"+index+"_"+i;
+          queued.push(msg);
+          return rpc("turn/steer",{threadId,expectedTurnId:turnId,input:text(msg)});
+        }));
+        if(phase==="before"||phase==="batch"){ res.writeHead(200,{"connection":"close"}); emit("response.created",{response:r}); }
+        steered=true;
+        return;
       }
       if(n>(withTool?3:2)) return res.writeHead(400).end();
       if(n===1 && !pre && native)assert.equal(input.at(-1).type,"configuration_update");
@@ -155,12 +210,15 @@ async function trial(mode,port){
     await wait(130);
     if(problem)throw problem;
     const posts=rows().filter(r=>r.threadId===threadId);
-    const pass=calls.length===pre+Number(withTool) && steered && compactions===expectedWindows &&
+    const pass=series?status==="completed" && seenAnswer && seen.length===schedule.length && calls.length===3 &&
+      !queued.length && idsSeen.size===13 && (control ? !posts.length : posts.length===seen.length &&
+      posts.filter(p=>p.continuation==="steer").length===11 && posts.every(p=>p.status===200 && p.setupTrace.attempts===1)):
+      calls.length===pre+Number(withTool) && steered && compactions===expectedWindows &&
       seen.length===pre+(withTool?3:2) && status==="completed" && seenAnswer && (control ? !posts.length :
         posts.length===seen.length+compactions && posts[pre+1+Number(compact)].continuation==="steer" &&
         posts.filter(p=>p.setupTrace.proof==="compaction").length===compactions &&
         posts.every(p=>p.status===200 && p.setupTrace.attempts===1));
-    console.log(JSON.stringify({mode,pass,toolCalls:calls.length,steered,status,seenAnswer,accepted:seen.length+compactions,compactions,cam:summarize(posts)}));
+    console.log(JSON.stringify({mode,pass,userMessages:idsSeen.size,toolCalls:calls.length,steered,status,seenAnswer,accepted:seen.length+compactions,compactions,cam:summarize(posts)}));
     if(!pass)process.exitCode=1;
   }finally{
     if(client&&client.exitCode===null){const end=once(client,"exit");client.kill();await end}
@@ -192,4 +250,6 @@ await run(trial, [
   "steer-native-after-compact-twice-bare-reason-custom",
   "steer-native-after-compact-partial",
   "steer-native-after-compact-reason-function-tool",
+  "control-native-series",
+  "steer-native-series",
 ]);

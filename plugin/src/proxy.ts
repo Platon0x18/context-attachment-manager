@@ -52,7 +52,7 @@ import { uploadLimit } from "./core/engine/adaptive.ts";
 import { networkPanel } from "./core/engine/network-panel.ts";
 import { BodyTooLarge, readManagedBody, requestLimit } from "./core/engine/request-body.ts";
 import { isEntryPoint } from "./core/entry.ts";
-import { inspectEncodedSSE, responseEvents, toolHistory, provesProgress, type Fence } from "./core/engine/continuation.ts";
+import { nativeSteer, inspectEncodedSSE, responseEvents, toolHistory, provesProgress, type Fence } from "./core/engine/continuation.ts";
 import { LruCache } from "./core/memory.ts";
 import { migrateDataOnce } from "./core/migrate-data.ts";
 import { claudeRequestStatsDirOf, claudeSelectionDirOf, dataDir, pixelCacheDirOf, selectionDirOf } from "./core/paths.ts";
@@ -594,7 +594,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     // Keep only the counters and image references needed when the response ends.
     const measure = (bytes: number | null, json: Json | null) => {
       if (turnKey && !imageRequest) {
-        history = toolHistory(json?.input, identity.threadId, identity.windowId, activeFence()?.steer, part => knownImageDigest(part));
+        history = toolHistory(json?.input, identity.threadId, identity.windowId, activeFence()?.steer, part => knownImageDigest(part), identity.turnId);
         streaming = json?.stream === true;
       }
       decodedBytes = bytes;
@@ -660,11 +660,16 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
       if (!res.writableFinished) {
         if (setupTrace?.stage === "dispatch" || setupTrace?.stage === "headers") {
           const prior = activeFence();
-          const proof = !finished && (!prior || prior === fence) && steering?.();
+          const proof = !finished && (!prior || prior === fence) && (setupTrace.stage === "dispatch" &&
+            streaming && !imageRequest ? nativeSteer(history, started) : steering?.());
+          if (!proof && !finished && streaming && turnKey) {
+            extra = { ...extra, steerDeclined: !history ? "history" : !history.steering ? "prefix" :
+              prior && prior !== fence ? "owner" : "stream" };
+          }
           rememberInterruption();
           if (proof && fence && activeFence() === fence && !fence.calls && !fence.checkpoint) {
             fence.steer = proof;
-            setupTrace.proof = proof.since !== undefined ? "steer-live" : proof.afterResult ? "steer-after-tool" : "steer-candidate";
+            setupTrace.proof = proof.native?.required ? "steer-native" : proof.since !== undefined ? "steer-live" : proof.afterResult ? "steer-after-tool" : "steer-candidate";
           }
         }
         if (setupTrace?.stage === "connect" || setupTrace?.stage === "refused") restoreProof();
@@ -769,7 +774,8 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
           stop(false);
           return;
         }
-        if (prior.steer) extra = { ...extra, continuation: "steer" };
+        if (prior.steer) extra = { ...extra, continuation: "steer",
+          steerProof: history?.steering?.nativeMatch ? "user-metadata" : "stream" };
         reserved = prior;
         continuing = true;
         fence = { until: performance.now() + 300_000 };
@@ -869,7 +875,8 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
         let encodedCalls: Fence["calls"];
         const events = !imageRequest && turnKey && status >= 200 && status < 300 && (declared || streaming)
           ? responseEvents(history, plain ? rememberInterruption : calls => { encodedCalls = calls; }, setupTrace, !declared) : null;
-        if (plain && streaming && status === 200 && events) steering = () => events.steer(previousTool, started, previousCheckpoint);
+        if (plain && streaming && status === 200 && events) steering = () =>
+          events.native(started, events.steer(previousTool, started, previousCheckpoint));
         const wire = events && !plain ? inspectEncodedSSE(stream, coding, events, Number(headers["content-length"])) : stream;
         wire.on("data", (chunk: Buffer) => {
           if (plain) events?.push(chunk);

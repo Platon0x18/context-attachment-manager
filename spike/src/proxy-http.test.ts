@@ -836,3 +836,41 @@ for(const variant of ["verified","unknown","wrong-call","early-eof","changed-win
   assert.equal(await send(progress),400);
   assert.equal(accepted,variant==="verified"?3:2);
 });
+
+for (const kind of ["client","upstream","eof"]) test("native user batch after a partial event: "+kind,async t=>{
+  const turn="01960000-0123-7002-a000-010203040506";
+  const initial=[{type:"message",role:"user",id:"msg_01960000-0001-7111-b000-010203040506",content:[{type:"input_text",text:"start"}]}];
+  const closed=Promise.withResolvers<void>();
+  let accepted=0;
+  const {port}=await fixture(t,async(req,res)=>{
+    await buffer(req);
+    res.writeHead(200,{"content-type":"text/event-stream"});
+    if(++accepted===1){
+      res.on("close",()=>closed.resolve());
+      res.write(": ping\n\ndata: {");
+      if(kind==="upstream")setTimeout(()=>res.destroy(),40);
+      if(kind==="eof")res.end();
+      return;
+    }
+    res.end('data: {"type":"response.completed","response":{"id":"success","status":"completed","output":[]}}\n\n');
+  },0,[],0,true);
+  const first=await guardedResponse(port,turn,initial,"responses",5);
+  if(kind==="upstream")await assert.rejects(buffer(first));
+  else if(kind==="eof")await buffer(first);
+  else {await new Promise<void>(r=>first.once("data",()=>r()));first.destroy();}
+  await bounded(closed.promise,"client close");
+  const now=Date.now(),h=now.toString(16).padStart(12,"0");
+  const next=[1,2,3].map(i=>({...initial[0],id:"msg_"+h.slice(0,8)+"-"+h.slice(8)+"-7abc-b000-00000000000"+i,
+    content:[{type:"input_text",text:"queued "+i}], internal_chat_message_metadata_passthrough:{
+      turn_id:turn,create_time:now/1000,content_item_metadata:[{provenance:{type:"user"}}]}}));
+  const send=async(input:unknown[])=>{
+    const r=await guardedResponse(port,turn,input,"responses",5);
+    await buffer(r);return r.statusCode;
+  };
+  assert.equal(await send(initial),400);
+  assert.equal(await send([...initial,{...next[0],internal_chat_message_metadata_passthrough:undefined}]),400);
+  const body=[...initial,...next];
+  assert.deepEqual((await Promise.all([send(body),send(body),send(body)])).sort(),kind==="client"?[200,400,400]:[400,400,400]);
+  assert.equal(await send(body),400);
+  assert.equal(accepted,kind==="client"?2:1);
+});
