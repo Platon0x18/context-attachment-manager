@@ -3,7 +3,7 @@
 // service or model is contacted.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { writeFileSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import http from "node:http";
 import http2 from "node:http2";
 import { tmpdir } from "node:os";
@@ -25,6 +25,9 @@ type Seen = { sessions: number; pings: number; streams: Array<{ headers: http2.I
 
 async function fixture(t: TestContext, handler: (stream: http2.ServerHttp2Stream, headers: http2.IncomingHttpHeaders, seen: Seen) => void, env: Record<string, string> = {}) {
   const root = mkdtempSync(join(tmpdir(), "cam-h2-"));
+  if (env.TEST_DEDICATED) writeFileSync(join(root,"codex-dedicated-http1"),"");
+  if (env.TEST_GUARD) writeFileSync(join(root,"codex-stop-replay"),"");
+  if (env.TEST_H1_PORT) writeFileSync(join(root,"adaptive-upload-mib"),"1");
   const seen: Seen = { sessions: 0, pings: 0, streams: [] };
   const upstream = http2.createServer();
   upstream.on("session", (session) => { seen.sessions++; session.on("ping", () => { seen.pings++; }); session.on("error", () => {}); });
@@ -121,6 +124,7 @@ test("a stream the service refuses is sent again, and the client sees the answer
   assert.equal(result.status, 200);
   assert.equal(String(result.body), "second try");
   assert.equal(seen.streams.length, 2);
+  assert.equal(seen.sessions, 2);
   assert.deepEqual(seen.streams[0].body, seen.streams[1].body, "the same body went out again");
 });
 
@@ -165,4 +169,135 @@ for (const [how, breakOff] of [
     client.end("{}");
   }), "client hung after the upstream answer broke");
   assert.notEqual(outcome, "ended as if complete");
+});
+
+for (const reason of ["INTERNAL_ERROR","PROTOCOL_ERROR","ENHANCE_YOUR_CALM"] as const) {
+  for (const guard of [false,true]) test(`HTTP/2 ${reason}, guard=${guard}`, async t=>{
+    const {port,seen,root}=await fixture(t, stream=>stream.close(http2.constants[`NGHTTP2_${reason}`]),guard?{TEST_GUARD:"1"}:{});
+    const reply=await bounded(post(port,'{"input":[]}'),"reset");
+    assert.equal(reply.status,guard?400:502);
+    assert.equal(seen.streams.length,1);
+    if(guard) {
+      assert.equal(JSON.parse(reply.body.toString()).error.code,"cam_outcome_unknown");
+      assert.equal(logLines(root).find(r=>r.transport==="http").setupTrace.lastFailure,"H2_"+reason);
+      const page=await fetch("http://127.0.0.1:"+port+"/__cam/network");
+      assert.ok((await page.text()).includes("H2_"+reason));
+      assert.equal((await fetch("http://127.0.0.1:"+port+"/__cam/network",{headers:{origin:"https://example.org"}})).status,403);
+    } else assert.match(reply.body.toString(),/cannot reach chatgpt.com/);
+  });
+}
+for(const status of [403,429,502]) test("HTTP status from provider stays "+status,async t=>{
+  const {port,seen}=await fixture(t,stream=>{stream.respond({":status":status});stream.end("provider");},{TEST_GUARD:"1"});
+  const reply=await bounded(post(port,'{"input":[]}'),"status");
+  assert.equal(reply.status,status);
+  assert.equal(reply.body.toString(),"provider");
+  assert.equal(seen.streams.length,1);
+});
+
+test("adaptive upload avoids the warm H2 session for large bodies and after two resets", async t => {
+  const received: number[] = [];
+  const h1 = http.createServer(async (req,res) => {
+    let bytes=0;
+    for await (const chunk of req) bytes+=chunk.length;
+    received.push(bytes);
+    res.end("h1");
+  });
+  await new Promise<void>(resolve => h1.listen(0,"127.0.0.1",resolve));
+  t.after(()=>{ h1.closeAllConnections(); h1.close(); });
+  const {port,seen,root}=await fixture(t,(stream,_,state)=>{
+    if (state.streams.length > 2) return stream.close(http2.constants.NGHTTP2_ENHANCE_YOUR_CALM);
+    stream.respond({":status":200}); stream.end("h2");
+  },{TEST_GUARD:"1",TEST_H1_PORT:String((h1.address() as {port:number}).port)});
+  const small='{"input":[]}';
+  const large=JSON.stringify({input:[],payload:"x".repeat(1024*1024)});
+  assert.equal((await post(port,small)).body.toString(),"h2");
+  assert.equal((await post(port,large)).body.toString(),"h1");
+  assert.equal((await post(port,small)).body.toString(),"h2");
+  assert.equal((await post(port,small)).status,400);
+  assert.equal((await post(port,small)).status,400);
+  assert.deepEqual(received,[large.length]);
+  assert.equal((await post(port,small)).body.toString(),"h1");
+  assert.deepEqual(received,[large.length,small.length]);
+  assert.equal(seen.streams.length,4);
+  const logs=logLines(root).filter(r=>r.transport==="http");
+  assert.deepEqual(logs.map(r=>r.setupTrace.choice),["normal","size","normal","normal","normal","cooldown"]);
+  assert.equal(logs[1].setupTrace.sentBytes,large.length);
+  assert.ok(logs[1].setupTrace.writeMs>0);
+});
+
+const slow = { CAM_H2_PING_MS: "450", CAM_H2_SILENT_MS: "230" };
+
+test("H2 watchdog counts incoming body chunks even without ping replies", async t => {
+  const { port } = await fixture(t, stream => {
+    stream.respond({ ":status": 200 });
+    let left = 16;
+    const timer = setInterval(() => {
+      if (--left) stream.write("x");
+      else stream.end("x");
+    }, 50);
+    stream.once("close", () => clearInterval(timer));
+  }, slow);
+  assert.equal((await bounded(post(port, "{}"), "body stalled")).body.length, 16);
+});
+
+test("H2 watchdog still closes a silent connection", async t => {
+  const { port } = await fixture(t, stream => {
+    stream.respond({ ":status": 200 });
+    stream.write("x");
+  }, slow);
+  await assert.rejects(bounded(post(port, "{}"), "watchdog missed silence"), /aborted|reset/i);
+});
+
+test("image POST uses dedicated H1 and blocks a repeat after partial delivery", async t => {
+  let accepted = 0;
+  const h1 = http.createServer(async (req, res) => {
+    for await (const _ of req) { /* accept the entire POST */ }
+    if (++accepted === 1) return res.end("ok");
+    res.writeHead(200, { "content-length": "100" });
+    res.write("partial");
+    setTimeout(() => res.destroy(), 50);
+  });
+  await new Promise<void>(resolve => h1.listen(0, "127.0.0.1", resolve));
+  t.after(() => { h1.closeAllConnections(); h1.close(); });
+  const {port, seen} = await fixture(t, stream => stream.end("unexpected"), {
+    TEST_GUARD: "1", TEST_H1_PORT: String((h1.address() as {port:number}).port),
+  });
+  const send = (turn: string) => fetch("http://127.0.0.1:" + port + "/backend-api/codex/images/generations", {
+    method: "POST", body: "{}", headers: {"content-type":"application/json",
+      "x-codex-turn-metadata": JSON.stringify({thread_id:"11111111-1111-4111-8111-111111111111",turn_id:turn})}
+  });
+  assert.equal(await (await send("one")).text(), "ok");
+  await assert.rejects((await send("two")).text());
+  assert.equal((await send("two")).status, 400);
+  assert.equal(accepted, 2);
+  assert.equal(seen.streams.length, 0);
+});
+
+test("dedicated Codex responses use a fresh connection even for a small POST and never replay a reset", async t=>{
+  const received:string[]=[];
+  let connections=0;
+  const h1=http.createServer(async(req,res)=>{
+    let data="";
+    for await(const chunk of req)data+=chunk;
+    received.push(JSON.parse(data).tag);
+    if(received.length===2)req.socket.destroy();
+    else res.end("ok");
+  });
+  h1.on("connection",()=>connections++);
+  await new Promise<void>(resolve=>h1.listen(0,"127.0.0.1",resolve));
+  t.after(()=>{h1.closeAllConnections();h1.close();});
+  const {port,root,seen}=await fixture(t,s=>s.close(http2.constants.NGHTTP2_INTERNAL_ERROR),{
+    TEST_DEDICATED:"1",TEST_GUARD:"1",TEST_H1_PORT:String((h1.address() as {port:number}).port)
+  });
+  for(const [tag,code] of [["one",200],["lost",400],["fresh",200]] as const){
+    const r=await post(port,JSON.stringify({input:[],tag}));
+    assert.equal(r.status,code);
+    if(code===400)assert.equal(JSON.parse(r.body.toString()).error.code,"cam_outcome_unknown");
+  }
+  assert.equal(seen.streams.length,0);
+  assert.deepEqual(received,["one","lost","fresh"]);
+  assert.equal(connections,3);
+  const logs=logLines(root).filter(r=>r.transport==="http");
+  assert.equal(logs.length,3);
+  assert.ok(logs.every(r=>r.setupTrace.choice==="dedicated"&&r.setupTrace.attempts===1));
 });

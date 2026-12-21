@@ -20,9 +20,10 @@
 // The way to the services is core/engine/transport.ts; what is particular to Codex and to Claude Code is in
 // adapters/codex/engine.ts, adapters/claude/engine.ts and adapters/claude/panel-web.ts.
 
+import { createHmac, randomBytes } from "node:crypto";
 import http, { type IncomingHttpHeaders } from "node:http";
 import type net from "node:net";
-import { mkdirSync, readFileSync, watch, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, watch, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Duplex } from "node:stream";
@@ -45,10 +46,13 @@ import { setPixelCache } from "./core/pixels.ts";
 import { pruneDiskCaches, prunePlatformOrphans } from "./core/disk-cache.ts";
 import { REMEMBERED, type SentPrefix } from "./adapters/protocols/anthropic-messages/cache.ts";
 import { readThinkingRecord, recordSent, writeThinkingRecord, type ThinkingRecord } from "./adapters/protocols/anthropic-messages/thinking.ts";
-import { connectUpstream, decodeBodyAsync, encodeBodyAsync, HOP_BY_HOP, log, outboundProxy, ownRequest, parseBodyAsync, readSystemProxyAsync, redactImages, type ParsedBody } from "./core/engine/transport.ts";
-import { sendUpstream } from "./core/engine/upstream.ts";
+import { decodeBodyAsync, encodeBodyAsync, HOP_BY_HOP, log, outboundProxy, ownRequest, parseBodyAsync, readSystemProxyAsync, redactImages, type ParsedBody } from "./core/engine/transport.ts";
+import { holdIdleSleep, connectWebSocket, sendUpstream, type SetupTrace } from "./core/engine/upstream.ts";
+import { uploadLimit } from "./core/engine/adaptive.ts";
+import { networkPanel } from "./core/engine/network-panel.ts";
 import { BodyTooLarge, readManagedBody, requestLimit } from "./core/engine/request-body.ts";
 import { isEntryPoint } from "./core/entry.ts";
+import { nativeSteer, inspectEncodedSSE, responseEvents, toolHistory, provesProgress, type Fence } from "./core/engine/continuation.ts";
 import { LruCache } from "./core/memory.ts";
 import { migrateDataOnce } from "./core/migrate-data.ts";
 import { claudeRequestStatsDirOf, claudeSelectionDirOf, dataDir, pixelCacheDirOf, selectionDirOf } from "./core/paths.ts";
@@ -202,6 +206,22 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
   }
   // --force-http answers every Responses WebSocket upgrade with 426, Codex's own signal to use HTTP for the session.
   const forceHttp = process.argv.includes("--force-http");
+  // Experimental, scoped to this data directory. HTTP can convey a terminal
+  // error before response headers, unlike a lost WebSocket connection.
+  const stopReplay = existsSync(join(root, "codex-stop-replay"));
+  // Profile opt-in for unreliable HTTP/2 paths. Never switch transport by replaying a POST.
+  const dedicated = stopReplay && existsSync(join(root, "codex-dedicated-http1"));
+  const network = networkPanel(root);
+  const limitBytesH1 = stopReplay ? uploadLimit(root) : 0;
+  const interrupted = new LruCache<Fence>(256);
+  // Completed plain SSE tool calls and compaction checkpoints, scoped to the immediate next POST.
+  // Never cache an input body, user text, tool arguments or results.
+  const lastProgress = new LruCache<Fence>(256);
+  // Keep an extra entry only while this exact request is in flight.
+  const activeBodies = new Set<string>();
+  // Compare consecutive wire bodies only within a turn. No digest or key in logs.
+  const compareKey = stopReplay ? randomBytes(32) : null;
+  const previousBody = new LruCache<string>(256);
   const wsRecovery = new WsRecovery();
   const dumpDir = process.argv.includes("--dump-requests") ? join(dataDir(), "p2", "requests") : null;
   const sessionsDir = join(codexHome(), "sessions");
@@ -364,6 +384,16 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
   }, 500).unref();
 
   const onRequest = (req: http.IncomingMessage, res: http.ServerResponse) => {
+    if (stopReplay && req.url === "/__cam/network") {
+      if (req.method !== "GET" || !ownRequest(req.headers) || req.headers.origin !== undefined ||
+          !["none", "same-origin", undefined].includes(req.headers["sec-fetch-site"] as string | undefined)) {
+        res.writeHead(403).end(); return;
+      }
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control":"no-store",
+        "content-security-policy":"default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'" });
+      res.end(network.html());
+      return;
+    }
     if (req.url === "/__cam/health") {
       if (!ready) { res.writeHead(503).end(); return; }
       const clientRoot = req.headers["x-cam-data-dir-id"];
@@ -487,6 +517,45 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     const upstream = route.host;
     const platform = route.platform ?? (upstream === CLAUDE_HOST ? "claude" : "codex");
     const identity = requestIdentity(req.headers);
+    // Small image prompts can have very large replies. Isolate both directions.
+    const imageRequest = limitBytesH1 > 0 && /\/images\/(generations|edits)$/.test(path);
+    const guarded = stopReplay && platform === "codex" && req.method === "POST" && (imageRequest || /\/responses$/.test(path));
+    const turnKey = guarded && typeof identity.threadId === "string" && identity.threadId && typeof identity.turnId === "string" && identity.turnId
+      ? JSON.stringify([route.host, route.port, route.url.split("?")[0], identity.threadId, identity.turnId]) : null;
+    let streaming = false;
+    let history: ReturnType<typeof toolHistory>;
+    let fence: Fence | undefined;
+    let continuing = false;
+    let steering: (() => Fence["steer"]) | undefined;
+    let previousTool = false;
+    let previousCheckpoint = false;
+    let reserved: Fence | undefined;
+    let activeBody: string | undefined;
+    // Restore only if this request still owns the reservation.
+    const restoreProof = () => {
+      if (!turnKey || !reserved || !fence || interrupted.get(turnKey) !== fence) return;
+      interrupted.set(turnKey, reserved);
+      reserved = undefined;
+    };
+    const activeFence = () => {
+      const entry = turnKey ? interrupted.get(turnKey) : undefined;
+      return entry && entry.until > performance.now() ? entry : undefined;
+    };
+    const rememberInterruption = (calls?: Fence["calls"]) => {
+      if (!turnKey) return;
+      const current = activeFence();
+      if (current && current !== fence) {
+        // A late callback from a consumed proof cannot revoke its successor.
+        // But an independent in-flight POST with an unknown outcome must
+        // supersede a provisional proof so its owner's EOF cannot clear it.
+        if (fence || calls) return;
+      }
+      if (!fence) fence = { until: 0 };
+      // Start the full protection window at interruption, even on a slow upload.
+      fence.until = performance.now() + 300_000;
+      if (calls) { fence.calls = calls; fence.toolWindow = history?.window; }
+      interrupted.set(turnKey, fence);
+    };
     const peer = req.method === "POST" ? handoffPeer(route, req.headers) : null;
     const appProfile = req.method === "POST" && platform === "antigravity" ? handoff.google.bootstrap(route,req.headers) : null;
     const prepareHandoff = (json: Json, available: number) => {
@@ -516,7 +585,10 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     let responseBytes = 0;
     let status = 0;
     let finished = false;
-    let extra: Json = {};
+    const isolatedPost = dedicated && !route.platform && upstream === UPSTREAM_HOST && path === CODEX_BASE + "responses";
+    const setupTrace: SetupTrace | undefined = guarded ? { attempts: 0, stage: "connect", budget: network.budget, choice: imageRequest ? "image" : isolatedPost ? "dedicated" : undefined, limit: limitBytesH1 } : undefined;
+    if (setupTrace) network.start(id, setupTrace);
+    let extra: Json = setupTrace ? { setupTrace } : {};
     const dumpName = (suffix: string) => join(dumpDir!, `${new Date(started).toISOString().replaceAll(":", "-")}-${id}${suffix}`);
     let decodedBytes: number | null = null;
     let details: Json = {};
@@ -524,6 +596,10 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     let resolveSizes: ReturnType<typeof prepareClaudeImageSizes> | undefined;
     // Keep only the counters and image references needed when the response ends.
     const measure = (bytes: number | null, json: Json | null) => {
+      if (turnKey && !imageRequest) {
+        history = toolHistory(json?.input, identity.threadId, identity.windowId, activeFence()?.steer, part => knownImageDigest(part), identity.turnId);
+        streaming = json?.stream === true;
+      }
       decodedBytes = bytes;
       if (bytes === null) return;
       try {
@@ -541,6 +617,8 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     const finish = (error?: string) => {
       if (finished) return;
       finished = true;
+      if (activeBody) activeBodies.delete(activeBody);
+      if (setupTrace) network.end(id, status, error);
       try {
         if (resolveSizes && claudeSession) {
           try { imageSizes = resolveSizes(loadClaudeIndex(claudeSession, claudeHome(), stableIdTimes(claudeSelectionDirOf()))); }
@@ -556,6 +634,25 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
         if (claudeSession && (claudeConversationRequest(details) || extra.rewrite?.blocked)) recordRequest(claudeSession, imageSizes ? { ...entry, imageSizes } : entry, claudeRequestStatsDirOf());
       } catch { /* lost: this request's log line and statistics */ }
     };
+    // Codex CLI 0.179 retries 502, 424 and 409. A local 400 rejects automatic
+    // replay without claiming that the provider returned a response.
+    const stop = (undelivered: boolean, blockedFollowup = false) => {
+      const active = setupTrace?.proof === "already-active";
+      const code = active ? "cam_request_in_progress" : undelivered ? "cam_not_delivered" : "cam_outcome_unknown";
+      const message = say(currentLang(), active ? "proxy.inProgress" : undelivered ? "proxy.notDelivered" :
+        blockedFollowup ? "proxy.blockedFollowup" : "proxy.outcomeUnknown");
+      extra = { ...extra, localStatus: 400, localError: code };
+      res.writeHead(400, { "content-type": "application/json", "cache-control": "no-store" });
+      res.end(JSON.stringify({ error: { type: "cam_error", code, message } }));
+      finish(code);
+    };
+    const initialFence = activeFence();
+    if (initialFence && !initialFence.calls && !initialFence.checkpoint && !initialFence.steer) {
+      if (setupTrace) setupTrace.proof = "no-proof";
+      req.resume();
+      stop(false);
+      return;
+    }
     // What to send, in order: body null streams the request through unchanged. v0.4: Anthropic refusing an attempt's
     // thinking after the changed history (thinkingRejected) moves on to the next one (see ClaudeAttempt), the last being
     // the original as Claude Code built it; the statistics say which went out (the panel shows a fallback).
@@ -564,7 +661,25 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
       | { kind: "plain"; body: Buffer | null; raw?: Buffer; report: Json | null; edited: boolean; prefix?: SentPrefix };
     const connecting = new AbortController();
     res.once("close", () => {
-      if (!res.writableFinished) { connecting.abort(); finish("client closed before the response ended"); }
+      if (!res.writableFinished) {
+        if (setupTrace?.stage === "dispatch" || setupTrace?.stage === "headers") {
+          const prior = activeFence();
+          const proof = !finished && (!prior || prior === fence) && (setupTrace.stage === "dispatch" &&
+            streaming && !imageRequest ? nativeSteer(history, started) : steering?.());
+          if (!proof && !finished && streaming && turnKey) {
+            extra = { ...extra, steerDeclined: !history ? "history" : !history.steering ? "prefix" :
+              prior && prior !== fence ? "owner" : "stream" };
+          }
+          rememberInterruption();
+          if (proof && fence && activeFence() === fence && !fence.calls && !fence.checkpoint) {
+            fence.steer = proof;
+            setupTrace.proof = proof.native?.required ? "steer-native" : proof.since !== undefined ? "steer-live" : proof.afterResult ? "steer-after-tool" : "steer-candidate";
+          }
+        }
+        if (setupTrace?.stage === "connect" || setupTrace?.stage === "refused") restoreProof();
+        connecting.abort();
+        finish("client closed before the response ended");
+      }
     });
     // Finish selection before contacting the provider. Only the outgoing body needs to stay
     // available for retries (upstream.ts), so large Codex histories can release the original as they stream in.
@@ -624,6 +739,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
         return send(rebuilt, fallbackBody);
       }
       const outgoing = forwardHeaders(req.headers, upstream, route.platform);
+      if (guarded) outgoing["accept-encoding"] = "identity";
       const hostname = upstream.includes(":") ? `[${upstream}]` : upstream;
       outgoing.host = route.port && route.port !== (route.protocol === "http:" ? 80 : 443) ? `${hostname}:${route.port}` : hostname;
       if (body) outgoing["content-length"] = String(body.length);
@@ -645,10 +761,60 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
       const usage = requestUsage(report, decodedBytes, edited ? raw?.length ?? report?.decodedAfter : decodedBytes);
       raw = undefined;
       const target = { host: upstream, port: route.port ?? (route.protocol === "http:" ? 80 : 443), secure: route.protocol !== "http:", via: viaOf(upstream) };
-      sendUpstream(target, { method: req.method ?? "GET", path: route.url, headers: outgoing, body }, connecting.signal).then((answer) => {
+      // Check and consume the proof synchronously just before dispatch, even
+      // if another request changed the fence while this body was being read.
+      if (res.destroyed || connecting.signal.aborted) return;
+      const digest = turnKey && compareKey && body ? createHmac("sha256", compareKey).update(body).digest("hex") : null;
+      const key = digest && turnKey ? turnKey + ":" + digest : null;
+      if (key && activeBodies.has(key)) {
+        if (setupTrace) setupTrace.proof = "already-active";
+        stop(false);
+        return;
+      }
+      const prior = activeFence();
+      if (prior) {
+        if ((prior.steer && !streaming) || !provesProgress(prior, history)) {
+          if (setupTrace) setupTrace.proof = "unmatched";
+          if (prior.steer) extra = { ...extra, steerDeclined: !streaming ? "stream" :
+            !history ? "history" : !history.steering ? "structure" : history.steering.declined ?? "owner" };
+          stop(false, !!prior.steer);
+          return;
+        }
+        if (prior.steer) extra = { ...extra, continuation: "steer",
+          steerProof: history?.steering?.nativeMatch ?? "stream" };
+        reserved = prior;
+        continuing = true;
+        fence = { until: performance.now() + 300_000 };
+        interrupted.set(turnKey!, fence);
+      }
+      if (turnKey) {
+        const priorTools = prior ?? lastProgress.get(turnKey);
+        previousCheckpoint = !!(priorTools?.checkpoint && priorTools.until > performance.now() &&
+          provesProgress(priorTools, history));
+        const last = history?.steering?.lastCall;
+        previousTool = !!(last && priorTools && priorTools.until > performance.now() &&
+          priorTools.toolWindow === history?.window && priorTools.calls?.has(last) && provesProgress(priorTools, history));
+        lastProgress.delete(turnKey);
+      }
+      if (key) {
+        activeBody = key;
+        activeBodies.add(key);
+      }
+      if (turnKey && compareKey) {
+        if (digest && body) {
+          const previous = previousBody.get(turnKey);
+          if (previous) extra.sameWireBody = digest === previous;
+          previousBody.set(turnKey, digest);
+        } else previousBody.delete(turnKey);
+      }
+      if (guarded && process.platform === "darwin") res.once("close", holdIdleSleep());
+      sendUpstream(target, { method: req.method ?? "GET", path: route.url, headers: outgoing, body }, connecting.signal, setupTrace).then((answer) => {
         // The client can cancel while the request is on its way.
         if (res.destroyed) { attempts.length = 0; answer.cancel(); return; }
         status = answer.status;
+        // A gateway failure does not prove a POST was rejected before dispatch.
+        // Preserve the first response and stop automatic replay in this turn.
+        if (guarded && status >= 500 && status < 600) rememberInterruption();
         if (status >= 200 && status < 300 && edited && report?.handoff) deliveredTransfer?.();
         if (status !== 400) withoutTransfer = validTransfer = deliveredTransfer = undefined;
         // v0.12: how the request went out, for diagnosing (connectMs is 0 on a connection already open).
@@ -702,12 +868,51 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
         if (usage && status >= 200 && status < 300) res.once("finish", () => recordUsage(usage, root));
         // Experiments only (--dump-requests): the response too, for its usage and what Anthropic changed.
         const captured: Buffer[] = [];
-        stream.on("data", (chunk: Buffer) => {
+        const mime = String(headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
+        const declared = mime === "text/event-stream";
+        const coding = String(headers["content-encoding"] ?? "").trim().toLowerCase();
+        const plain = !coding || coding === "identity";
+        if (setupTrace && !imageRequest) {
+          setupTrace.media = ["text/event-stream","application/json","text/plain","application/octet-stream",""].includes(mime) ? mime || "missing" : "other";
+          setupTrace.proof = !plain ? "encoded" : streaming ? "pending" : "not-streaming";
+        }
+        // The CLI can retry any successful streaming response without a final
+        // event, including an empty 202/204. A decoder may fail on its trailer.
+        let encodedCalls: Fence["calls"];
+        const events = !imageRequest && turnKey && status >= 200 && status < 300 && (declared || streaming)
+          ? responseEvents(history, plain ? rememberInterruption : calls => { encodedCalls = calls; }, setupTrace, !declared) : null;
+        if (plain && streaming && status === 200 && events) steering = () =>
+          events.native(started, events.steer(previousTool, started, previousCheckpoint));
+        const wire = events && !plain ? inspectEncodedSSE(stream, coding, events, Number(headers["content-length"])) : stream;
+        wire.on("data", (chunk: Buffer) => {
+          if (plain) events?.push(chunk);
           responseBytes += chunk.length;
           if (appProfile ? responseBytes <= profileLimit : dumpDir && claudeSession && responseBytes <= 8 * 1024 * 1024) captured.push(chunk);
         });
-        stream.pipe(res);
-        stream.on("end", () => {
+        wire.pipe(res);
+        wire.on("end", () => {
+          if (events?.interrupted()) {
+            rememberInterruption();
+            finish("cam_missing_completion");
+            return;
+          }
+          if (encodedCalls && continuing && !res.destroyed) rememberInterruption(encodedCalls);
+          // Only the owner of a consumed proof may arm a single continuation.
+          // Wait for a clean EOF, including the decoder trailer when compressed.
+          const checkpoint = events?.checkpoint();
+          if (checkpoint && !continuing && plain && streaming && status === 200 && turnKey && !res.destroyed) {
+            lastProgress.set(turnKey, { until: performance.now() + 300_000, checkpoint });
+          }
+          if (checkpoint && continuing && !res.destroyed && fence && !fence.calls && activeFence() === fence) {
+            fence.checkpoint = checkpoint;
+          }
+          if (events && plain && streaming && status === 200 && turnKey && fence?.calls &&
+              activeFence() === fence && !res.destroyed) {
+            lastProgress.set(turnKey, { until: performance.now() + 300_000, calls: fence.calls, toolWindow: history?.window });
+          }
+          if (events && !continuing && fence && turnKey && activeFence() === fence && !res.destroyed) {
+            interrupted.delete(turnKey);
+          }
           if (appProfile) {
             if (responseBytes <= profileLimit) appProfile(status,Buffer.concat(captured),headers["content-encoding"] as string | undefined);
             finish();
@@ -724,14 +929,28 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
           finish();
         });
         // A partial response cannot be ended as if it were complete: propagate the broken stream to Codex.
-        stream.on("error", (error) => { finish(String(error)); res.destroy(error); });
+        wire.on("error", (error) => {
+          if (!res.writableFinished) rememberInterruption();
+          finish(guarded ? "cam_stream_interrupted" : String(error));
+          res.destroy(error);
+        });
         // Log once, and release the upstream stream when the client no longer consumes it.
         res.on("close", () => {
-          if (!res.writableFinished) answer.cancel();
+          if (!res.writableFinished) {
+            if (wire !== stream) wire.destroy();
+            answer.cancel();
+          }
           finish(res.writableFinished ? undefined : "client closed before the response ended");
         });
       }, (error) => {
         attempts.length = 0;
+        if (guarded && !res.destroyed && !res.headersSent) {
+          const undelivered = setupTrace?.stage === "connect" || setupTrace?.stage === "refused";
+          if (undelivered) restoreProof();
+          else rememberInterruption();
+          stop(undelivered);
+          return;
+        }
         if (!res.destroyed) {
           if (!res.headersSent) res.writeHead(502, { "content-type": "text/plain" });
           res.end(`codex-attachment-manager proxy: cannot reach ${upstream}`);
@@ -755,7 +974,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
       const large = error instanceof BodyTooLarge;
       const limitBytes = large ? error.limit ?? limit : limit;
       status = large ? 413 : 400;
-      extra = { rewrite: { blocked: true, skipped: large ? "body too large" : "body processing failed", limitBytes } };
+      extra = { ...extra, rewrite: { blocked: true, skipped: large ? "body too large" : "body processing failed", limitBytes } };
       const message = large ? say(currentLang(), "proxy.bodyTooLarge", { limit: limitBytes / 1024 ** 2 }) : say(currentLang(), "proxy.bodyProcessingFailed");
       const body = JSON.stringify({ error: { message, type: "invalid_request_error", code: large ? "cam_body_too_large" : "cam_body_processing_failed" } });
       res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
@@ -772,9 +991,10 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
       const managed = rewrite || claudeRewrite || coreRewrite;
       let original: Buffer, decoded: Buffer | null, parsed: ParsedBody | null;
       if (managed) {
+        let codex: ReturnType<typeof codexRequestReader> | undefined;
         let gemini: ReturnType<typeof antigravityRequestReader> | undefined;
         const incoming = await readManagedBody(req, encoding, limit, bytes => { requestBytes = bytes; },
-          rewrite ? () => codexRequestReader(sessionsDir, identity.threadId!, identity.forkedFrom)
+          rewrite ? () => (codex = codexRequestReader(sessionsDir, identity.threadId!, identity.forkedFrom))
             : antigravity ? () => (gemini = antigravityRequestReader()) : undefined);
         if (res.destroyed) return;
         if (incoming.streamed) {
@@ -799,11 +1019,15 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
               };
             } else reader.payloads.clear();
           } else {
-            const offer = await prepareHandoff(incoming.parsed.json, limit - incoming.decodedBytes);
+            if (!codex) throw new Error("missing Codex stream reader");
+            const reader = codex;
+            const oversized = incoming.decodedBytes > limit;
+            const offer = oversized ? null : await prepareHandoff(incoming.parsed.json, limit - incoming.decodedBytes);
             const originalInput = incoming.parsed.json.input;
             ({ report } = rewriteCodexInput(incoming.parsed, identity.threadId!, sessionsDir, selectionDir, identity.turnId, identity.forkedFrom, undefined, resumeGroups, offer));
             if (report.skipped) throw new Error("unsafe rewrite");
-            raw = Buffer.from(JSON.stringify(incoming.parsed.json));
+            raw = reader.materialize(incoming.parsed.json, limit, oversized);
+            if (oversized) report.indexedImageBytes = reader.indexedBytes();
             if (offer && report.handoff) {
               validTransfer = offer.valid;
               deliveredTransfer = offer.delivered;
@@ -812,7 +1036,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
                 const fallback = rewriteCodexInput(incoming.parsed, identity.threadId!, sessionsDir, selectionDir,
                   identity.turnId, identity.forkedFrom, undefined, resumeGroups);
                 if (fallback.report.skipped) throw Error("unsafe rewrite");
-                const ordinary = Buffer.from(JSON.stringify(incoming.parsed.json));
+                const ordinary = reader.materialize(incoming.parsed.json, limit, oversized);
                 return [{ kind: "plain", body: ordinary, raw: ordinary, report: fallback.report, edited: true }];
               };
             }
@@ -917,7 +1141,8 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     const thread = identity.threadId;
     const required = /\/responses$/.test(path) && needsRewrite(thread, selectionDir, sessionsDir, identity.forkedFrom);
     let attempt: WsAttempt | undefined;
-    if (required && !forceHttp && thread && route.host === UPSTREAM_HOST && !route.platform &&
+    const guardedUpgrade = stopReplay && (route.platform ? route.platform === "codex" : route.host !== CLAUDE_HOST);
+    if (required && !guardedUpgrade && !forceHttp && thread && route.host === UPSTREAM_HOST && !route.platform &&
         req.method === "GET" && req.headers["sec-websocket-version"] === "13" && req.headers.upgrade?.toLowerCase() === "websocket" &&
         path === CODEX_BASE + "responses" && !identity.parentThreadId && !identity.forkedFrom && !identity.subagentKind &&
         typeof req.headers["sec-websocket-key"] === "string") {
@@ -931,19 +1156,26 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
       } catch { /* no proof */ }
     }
     const managed = !!attempt;
-    if (/\/responses$/.test(path) && (forceHttp || (required && !managed))) {
+    if (/\/responses$/.test(path) && (guardedUpgrade || forceHttp || (required && !managed))) {
       client.end("HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
-      log({ at: new Date(started).toISOString(), id, transport: "websocket", path, declined: 426, reason: forceHttp ? "--force-http" : "thread needs its requests rewritten", ...identity });
+      log({ at: new Date(started).toISOString(), id, transport: "websocket", path, declined: 426, reason: guardedUpgrade ? "codex-stop-replay" : forceHttp ? "--force-http" : "thread needs its requests rewritten", ...identity });
       return;
     }
     let up = managed ? 0 : head.length;
     let down = 0;
     let upstreamStatus: string | null = null;
     upgrading++;
-    connectUpstream(viaOf(route.host), route.host, undefined, route.port, route.protocol !== "http:").then((socket) => {
+    const setup = new AbortController();
+    const abortSetup = () => setup.abort();
+    client.once("close", abortSetup);
+    client.once("end", abortSetup);
+    const detach = () => { client.off("close", abortSetup); client.off("end", abortSetup); };
+    const secure = route.protocol !== "http:";
+    connectWebSocket({ via: viaOf(route.host), host: route.host, port: route.port ?? (secure ? 443 : 80), secure }, setup.signal).then((socket) => {
+      detach();
       upgrading--;
       // The client went away while the upstream connected: its close has passed, nothing would close this one.
-      if (client.destroyed) { socket.destroy(); return; }
+      if (setup.signal.aborted || client.destroyed) { socket.destroy(); client.destroy(); return; }
       const connection: Live = { client, socket, last: Date.now(), closedForSelection: false, activeWhileUnchecked: false, path, identity, managed };
       sockets.add(connection);
       if (identity.threadId) {
@@ -1000,6 +1232,8 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
       });
     }, (error) => {
       upgrading--;
+      detach();
+      if (setup.signal.aborted) { client.destroy(); return; }
       client.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
       log({ at: new Date(started).toISOString(), id, transport: "websocket", path, error: String(error), ...requestIdentity(req.headers) });
     });

@@ -20,7 +20,7 @@ export class BodyTooLarge extends Error {
     this.limit = limit;
   }
 }
-type Reader = { write: (chunk: Buffer) => void; finish: () => Pick<ParsedBody, "text" | "json"> };
+type Reader = { indexedBytes?: () => number; write: (chunk: Buffer) => void; finish: () => Pick<ParsedBody, "text" | "json"> };
 type IncomingBody = { streamed: false; original: Buffer; decoded: Buffer | null; parsed: ParsedBody | null }
   | { streamed: true; decodedBytes: number; parsed: ReturnType<Reader["finish"]> };
 
@@ -32,7 +32,11 @@ export async function readManagedBody(req: IncomingMessage, encoding: string | u
   const decoder = encoding === "gzip" ? zlib.createGunzip() : encoding === "br" ? zlib.createBrotliDecompress()
     : encoding === "zstd" ? zlib.createZstdDecompress() : null;
   // Incompressible data has a small framing overhead. Bound even invalid or padded wire representations.
-  const wireLimit = decoder ? limit + MIB : limit;
+  // Only the default streaming reader may discount image bytes that
+  // were matched to storage and released. Explicit operator limits stay
+  // absolute. Keep a hard bound on work even for repeated known images.
+  const creditCap = !process.env.CAM_MAX_BODY_MIB?.trim() && limit === 256 * MIB ? 768 * MIB : 0;
+  const allowance = () => limit + Math.min(creditCap, reader?.indexedBytes?.() ?? 0);
   const raw: Buffer[] = [];
   const decoded: Buffer[] = [];
   let reader: Reader | undefined;
@@ -42,7 +46,7 @@ export async function readManagedBody(req: IncomingMessage, encoding: string | u
 
   function accept(chunk: Buffer) {
     size += chunk.length;
-    if (size > limit) throw new BodyTooLarge();
+    if (size > allowance()) throw new BodyTooLarge();
     // Keep small requests byte-for-byte for the usual pass-through and retry paths. Once
     // streaming starts, release both representations and forbid fallback to the raw request.
     if (!reader && startReader && size > STREAM_AFTER) {
@@ -93,7 +97,7 @@ export async function readManagedBody(req: IncomingMessage, encoding: string | u
     for await (const chunk of req.iterator({ destroyOnReturn: false })) {
       received += chunk.length;
       count(received);
-      if (received > wireLimit) throw new BodyTooLarge();
+      if (received > allowance() + (decoder ? MIB : 0)) throw new BodyTooLarge();
       if (identity) accept(chunk);
       else {
         if (!reader && !(startReader && invalid && received > STREAM_AFTER)) raw.push(chunk);

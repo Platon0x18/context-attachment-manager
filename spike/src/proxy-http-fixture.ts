@@ -10,12 +10,25 @@ if (!upstreamPort) throw new Error("missing synthetic upstream port");
 // lifecycle; only the TLS handshake is replaced, in this isolated child process.
 // v0.12: CAM_TEST_UPSTREAM_H2=1, the handshake agrees on HTTP/2 (ALPN "h2"), for an HTTP/2 upstream speaking it in
 // the clear; otherwise no protocol is agreed and the engine uses HTTP/1.1, as with a service that offers no HTTP/2.
+let failures = Number(process.env.CAM_TEST_SETUP_FAILURES ?? 0);
+let connectionIndex = 0;
 tls.connect = ((_options: unknown, callback: () => void) => {
-  const socket = net.connect(upstreamPort, "127.0.0.1", () => {
+  if (++connectionIndex === Number(process.env.CAM_TEST_FAIL_DIAL_AT)) {
+    const pending = new net.Socket();
+    queueMicrotask(() => pending.destroy(Object.assign(new Error("synthetic DNS error"), { code: "ENOTFOUND" })));
+    return pending;
+  }
+  if (failures-- > 0) {
+    const pending = new net.Socket();
+    queueMicrotask(() => pending.destroy(Object.assign(new Error("setup reset"), { code: "ECONNRESET" })));
+    return pending;
+  }
+  const h1 = process.env.TEST_H1_PORT && !(_options as { ALPNProtocols: string[] }).ALPNProtocols.includes("h2");
+  const socket = net.connect(h1 ? Number(process.env.TEST_H1_PORT) : upstreamPort, "127.0.0.1", () => {
     const delay = Number(process.env.CAM_TEST_CONNECT_DELAY ?? 0);
     if (delay) setTimeout(callback, delay).unref(); else callback();
   });
-  if (process.env.CAM_TEST_UPSTREAM_H2 === "1") Object.assign(socket, { alpnProtocol: "h2" });
+  if (!h1 && process.env.CAM_TEST_UPSTREAM_H2 === "1") Object.assign(socket, { alpnProtocol: "h2" });
   return socket;
 }) as typeof tls.connect;
 const scriptUrl = new URL("../../plugin/src/proxy.ts", import.meta.url);

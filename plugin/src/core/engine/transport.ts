@@ -83,36 +83,46 @@ const ignore = () => {};
 // protocols offered in the TLS handshake (v0.12: ["h2", "http/1.1"] when the request may go over HTTP/2; the caller
 // reads the server's choice from the socket's alpnProtocol). The signal cancels the setup only: once the connection is
 // up it no longer touches it, since an HTTP/2 connection outlives the request that opened it (upstream.ts).
-export function connectUpstream(via: { host: string; port: number } | null, upstream: string, signal?: AbortSignal, port = 443, secure = true, alpn: string[] = ["http/1.1"], timeoutMs = CONNECT_TIMEOUT_MS): Promise<net.Socket> {
+export function connectUpstream(via: { host: string; port: number } | null, upstream: string, signal?: AbortSignal, port = 443, secure = true, alpn: string[] = ["http/1.1"], timeoutMs = CONNECT_TIMEOUT_MS, phase?: (step: string) => void): Promise<net.Socket> {
   return new Promise((ok, fail) => {
     const sockets: net.Socket[] = [];
     let done = false;
     const onError = (error: Error) => finish(error);
+    const onClose = () => finish(Object.assign(new Error("upstream closed during setup"), { code: "ECONNRESET" }));
     const onAbort = () => finish(new Error("upstream connection cancelled"));
-    const timer = setTimeout(() => finish(new Error("upstream connection timed out")), timeoutMs);
+    const timer = setTimeout(() => finish(Object.assign(new Error("upstream connection timed out"), { code: "ETIMEDOUT" })), timeoutMs);
     const finish = (error: Error | null, socket?: net.Socket) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
       // Errors after this are the caller's to handle; one listener stays so none can go unhandled in between.
-      for (const each of sockets) { each.off("error", onError); each.on("error", ignore); }
+      for (const each of sockets) { each.off("close", onClose); each.off("error", onError); each.on("error", ignore); }
       if (error) { for (const each of sockets) each.destroy(); fail(error); } else ok(socket!);
     };
-    const track = <T extends net.Socket>(socket: T): T => { sockets.push(socket); socket.on("error", onError); return socket; };
+    const track = <T extends net.Socket>(socket: T): T => { sockets.push(socket); socket.on("error", onError); socket.once("close", onClose); return socket; };
     if (signal?.aborted) { onAbort(); return; }
     signal?.addEventListener("abort", onAbort, { once: true });
+    const observe = (socket: net.Socket, host: string, next: string) => {
+      if (!phase) return;
+      phase(net.isIP(host) ? "TCP" : "DNS");
+      socket.once("lookup", error => { if (!done && !error) phase("TCP"); });
+      socket.once("connect", () => { if (!done) phase(next); });
+    };
     const startTls = (socket?: net.Socket) => {
       if (!secure) {
         if (socket) { finish(null, socket); return; }
         const plain = track(net.connect({ host: upstream, port }, () => finish(null, plain)));
+        observe(plain, upstream, "TCP");
         return;
       }
       const connection = track(tls.connect({ socket, host: socket ? undefined : upstream, port, servername: net.isIP(upstream) ? undefined : upstream, ALPNProtocols: alpn }, () => finish(null, connection)));
+      if (socket) phase?.("TLS"); else observe(connection, upstream, "TLS");
     };
     if (!via) { startTls(); return; }
     const authority = `${upstream.includes(":") ? `[${upstream}]` : upstream}:${port}`;
     const proxy = track(net.connect({ port: via.port, host: via.host }, () => proxy.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`)));
+    observe(proxy, via.host, "CONNECT");
     let buffered = Buffer.alloc(0);
     const onData = (chunk: Buffer) => {
       buffered = Buffer.concat([buffered, chunk]);

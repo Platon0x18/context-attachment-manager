@@ -25,7 +25,7 @@ import { canonicalSelection, compactedImages } from "./recalled.ts";
 import { screenshotGroups } from "./screenshot-groups.ts";
 import { loadRequestIndex } from "./request-index.ts";
 import { applyHandoff, type Offer } from "../protocols/handoff.ts";
-import { generatedOmissions, type Access } from "./generated.ts";
+import { generatedOmissions, planWindow, windowSetting, type Access } from "./generated.ts";
 
 type Json = Record<string, any>;
 export const UPSTREAM_HOST = "chatgpt.com";
@@ -143,7 +143,9 @@ export function rewriteCodexInput({ json, text }: Pick<ParsedBody, "json" | "tex
     return { changed: false, report: { historyUnavailable: true } };
   }
   const replay = resumeGroups && saved.auto && !origin && !index.requestAmbiguous;
-  const result = rewriteIndexedInput(json, index, saved, sessionsDir, turnId, origin, { access, featureAfterTools: replay });
+  const keep = !access && !origin && !handoff && !resumeGroups && saved.auto && saved.threadId === threadId
+    ? windowSetting(dir, threadId) : undefined;
+  const result = rewriteIndexedInput(json, index, saved, sessionsDir, turnId, origin, { access, featureAfterTools: replay, keep });
   // External images live only in this outbound result, never in local numbering.
   if (handoff && !origin && saved.auto && !index.requestAmbiguous && !index.compaction && !result.report.unknown) {
     const applied = applyHandoff("codex", json.input, handoff);
@@ -163,7 +165,7 @@ export function rewriteCodexInput({ json, text }: Pick<ParsedBody, "json" | "tex
 // A managed full frame has already verified the request prefix. Use that
 // exact snapshot for both the rewrite and the next continuation's cursor.
 export function rewriteIndexedInput(json: Json, index: ThreadIndex, saved: Selection, sessionsDir: string,
-  turnId: string | null, origin: string | null, options: { access?: Access; featureAfterTools?: boolean } = {}
+  turnId: string | null, origin: string | null, options: { access?: Access; featureAfterTools?: boolean; keep?: 3 | 5 } = {}
 ): { changed: boolean; report: Json } {
   const { access } = options;
   const threadId = saved.threadId;
@@ -223,6 +225,19 @@ export function rewriteIndexedInput(json: Json, index: ThreadIndex, saved: Selec
   const generated = access && access.turnId === turnId && chosen && features && !origin
     ? generatedOmissions(index, sessionMetaOf(sessionsDir, threadId), json, current, selection.pinned ?? {}, access) : undefined;
   if (generated) for (const key of generated.cutoffs.keys()) leaveOut.add(key);
+  let windowReport: ReturnType<typeof planWindow>;
+  if (options.keep && !access && !origin && chosen && features && turnId && index.threadId === threadId) {
+    try {
+      const resends = compactedImages(index, current, true, requestImages,
+        requestImages.filter(ref => leaveOut.has(ref.key)), leaveOut).resend;
+      windowReport = planWindow(index, sessionMetaOf(sessionsDir, threadId), json, current,
+        turnId, selection.pinned ?? {}, options.keep, sessionsDir, requestImages, leaveOut, resends);
+      if (windowReport) {
+        for (const key of windowReport.removed) leaveOut.add(key);
+        for (const [key,id] of windowReport.copies) copies.set(key,id);
+      }
+    } catch { /* retain the ordinary selection if evidence is incomplete */ }
+  }
   const describe = (ref: ImageRef): Described | undefined => {
     const known = index.byKey.get(ref.key);
     if (known && known.contentId !== ref.contentId) return undefined;
@@ -272,7 +287,7 @@ export function rewriteIndexedInput(json: Json, index: ThreadIndex, saved: Selec
   let compacted: Json | null = null;
   let manifest: Set<string> | undefined;
   if (features && index.compaction) {
-    const needed = compactedImages(index, current, !!selection.auto, requestImages, report.replaced, leaveOut);
+    const needed = compactedImages(index, current, !!selection.auto, requestImages, report.replaced, leaveOut, windowReport?.skipRestore);
     const listed = needed.listed.map(image => describe(image)!).filter(Boolean);
     const originals = verifiedImages(index);
     const resend = needed.resend.flatMap((image) => {
@@ -331,6 +346,7 @@ export function rewriteIndexedInput(json: Json, index: ThreadIndex, saved: Selec
     locked: report.locked,
     sentImageHashes: report.sentContentIds.map((id) => id.slice(0, 16)),
     ...(selection.auto ? { auto: true } : {}),
+    ...(windowReport ? { visualWindow: windowReport.report } : {}),
     ...(uploadBatch ? { uploadBatch: true } : {}),
     ...(conflict.length ? { revisionConflict: conflict } : {}),
     ...(report.copies.length ? { copies: report.copies } : {}),

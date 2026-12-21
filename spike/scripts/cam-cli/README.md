@@ -1,0 +1,39 @@
+# Codex CLI loopback checks
+
+Run with Node 26 and Codex CLI 0.179.0 on PATH. Each suite creates a temporary home, a CAM profile with replay protection, and an HTTP fixture on loopback. The child processes receive no login or API credentials. All prompts, images, calls and provider responses are synthetic. The CLI builds the requests and performs the actual retries, compaction and steering.
+
+From the repository root run each suite separately. Pass scenario names after the script name to select individual cases.
+
+```sh
+node spike/scripts/cam-cli/direct.mjs
+node spike/scripts/cam-cli/steer.mjs
+node spike/scripts/cam-cli/visual.mjs
+node spike/scripts/cam-cli/power.mjs
+```
+
+The direct suite includes intentional failures. A pass requires the expected CLI exit and provider request count. The steering suite includes direct controls and requests using the native OpenAI wire format against a local URL. The compaction cases verify the window header, tool results and receipt of the queued message. The visual suite checks image counts and identity at the receiver. The macOS power check verifies that parallel users share an idle-sleep assertion and release it when finished.
+
+The runtime guard is enabled by the profile's `codex-stop-replay` flag. On macOS it prevents idle system sleep for up to 30 minutes per active guarded request, without changing display or power settings. A lost upstream response can still have an unknown outcome. Automatic replays without evidence of progress stay blocked.
+
+The `steer-native-series` case queues 13 user messages during a single turn with three completed local tool calls. It covers an interrupted draft, a heartbeat before the first response event, a partial event, steering before headers and a batch of three messages. The direct control must receive the same sequence. A native continuation requires the previous input prefix, the same turn and window, and evidence of new user input. This check assumes a trusted local client.
+
+## Indexed image histories
+
+For large histories CAM streams the upload and looks up existing image bytes in the local index. With the default settings only base64 payloads matched to stored originals count towards up to 768 MiB of additional input. The decoded input stays bounded at 1 GiB. Unmatched bytes and the final serialized body each have a 256 MiB limit. The cumulative check also applies during an unfinished image, before a match is available. An explicit `CAM_MAX_BODY_MIB` disables the additional allowance. No automatic request splitting occurs.
+
+These optional tests create large synthetic images in a temporary profile. The HTTP cases check that pinned and new images arrive unchanged, or that an oversized pinned set stays local. The CLI case checks the three most recently recalled images at the receiver.
+
+```sh
+node spike/src/large-codex-request.ts --indexed --zstd
+node spike/src/large-codex-request.ts --indexed
+node spike/src/large-codex-request.ts --keep-all --zstd
+node spike/scripts/cam-cli/visual.mjs window-indexed
+```
+
+## Cancelling and steering
+
+For an explicit stop, the interrupt cases wait for an interrupted turn, check that no extra request arrived, then start a different turn on the same thread. For an in-flight correction the turn stays the same. The command cases use short local timers to let Codex generate its own running and exited command status. They cover one completed command, overlapping commands, a draft tool call, a completed reasoning item and the next tool result. The clock cases deliberately wait for the CLI to emit a time reminder.
+
+A new native user message may be followed by one command status and one time reminder. CAM checks the original input, previously completed output items, message IDs, timestamps, turn, window and provenance. A status message alone cannot authorize another attempt. A refused follow-up records a fixed reason in `steerDeclined`. This check never writes message text or command arguments to the diagnostic field.
+
+With replay protection enabled, an optional empty file named `codex-dedicated-http1` in the CAM data directory selects a fresh HTTP/1.1 connection per built-in Codex responses POST on engine start. Remove it and restart the engine to restore adaptive selection. The option avoids shared HTTP/2 streams and adds connection setup time. A broken connection after dispatch still has an uncertain outcome and cannot safely trigger automatic delivery on a second connection.

@@ -139,7 +139,7 @@ export function canonicalSelection(index: ThreadIndex, selection: Selection): Se
 // it back after the marker, leaving that older prefix alone. A later fetch may
 // not retroactively remove the image from this marker's manifest.
 export function compactedImages(index: ThreadIndex, current: number, auto: boolean, requestImages: ImageRef[],
-  replaced: { key: string }[], leaveOut: Set<string>): { listed: IndexedImage[]; resend: IndexedImage[] } {
+  replaced: { key: string }[], leaveOut: Set<string>, skipRestore?: Set<string>): { listed: IndexedImage[]; resend: IndexedImage[] } {
   const listed: IndexedImage[] = [], resend: IndexedImage[] = [];
   if (!index.compaction) return { listed, resend };
   const present = new Set(requestImages.map(r => r.key));
@@ -156,7 +156,7 @@ export function compactedImages(index: ThreadIndex, current: number, auto: boole
     const dropped = image.compacted && !present.has(image.key);
     const restore = recalled.has(image.id) && !kept.has(image.id) && (dropped || omitted.has(image.key));
     if (dropped || restore) listed.push(image);
-    if (restore || (dropped && !leaveOut.has(image.key))) resend.push(image);
+    if ((restore && !skipRestore?.has(image.id)) || (dropped && !leaveOut.has(image.key))) resend.push(image);
   }
   return { listed, resend };
 }

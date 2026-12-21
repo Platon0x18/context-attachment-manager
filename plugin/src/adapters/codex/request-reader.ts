@@ -3,10 +3,11 @@
 // An unrecorded image stays in this request. No conversation fragments are spooled to disk.
 import { randomUUID } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
+import { BodyTooLarge } from "../../core/engine/request-body.ts";
 import { imageDigest, rememberImageDigest, type ImageDigest } from "../../core/images.ts";
 import { lazyImageUrls, sideChatOrigin } from "./thread-index.ts";
 
-type Deferred = { digest: ImageDigest; read: () => string };
+type Deferred = { bytes?: number; digest: ImageDigest; read: () => string };
 type Json = Record<string, any>;
 
 // For ordinary uploads yield the input bytes back on demand. They are already
@@ -42,6 +43,9 @@ export function codexRequestReader(sessionsDir: string, threadId: string, forked
   const images = new Map<string, Deferred>();
   const nonce = randomUUID();
   const decoder = new StringDecoder("utf8");
+  let indexed = 0;
+  let measuring = false;
+  let restored = 0;
   let text = "";
   let literal = "";
   let escaped = false;
@@ -62,7 +66,13 @@ export function codexRequestReader(sessionsDir: string, threadId: string, forked
     }
     const found = stored?.get(digest.contentId);
     const key = nonce + images.size;
-    images.set(key, { digest, read: found ? fromRollout(found, mime) : keepUrl(url) });
+    // Count only base64 that can be recovered byte-for-byte without
+    // retaining the URL. Unknown or unindexed data gets no credit.
+    const prefix = "data:" + mime + ";base64,";
+    const bytes = found && /^[A-Za-z0-9+/]+=*$/.test(url.slice(prefix.length))
+      ? Buffer.byteLength(JSON.stringify(prefix)) - 2 + digest.base64Chars : undefined;
+    if (bytes !== undefined) indexed += digest.base64Chars;
+    images.set(key, { digest, bytes, read: found ? fromRollout(found, mime) : keepUrl(url) });
     return JSON.stringify(key);
   }
 
@@ -102,6 +112,22 @@ export function codexRequestReader(sessionsDir: string, threadId: string, forked
   }
 
   return {
+    indexedBytes: () => indexed,
+    // Size the rewritten request before reading any kept indexed images.
+    // An over-limit history with no effective omissions must stay local.
+    materialize(json: Json, limit: number, oversized: boolean) {
+      if (oversized) {
+        restored = 0;
+        measuring = true;
+        try {
+          const skeleton = JSON.stringify(json);
+          if (Buffer.byteLength(skeleton) + restored > limit) throw new BodyTooLarge(limit);
+        } finally { measuring = false; }
+      }
+      const result = JSON.stringify(json);
+      if (Buffer.byteLength(result) > limit) throw new BodyTooLarge(limit);
+      return Buffer.from(result);
+    },
     write(chunk: Buffer) { scan(decoder.write(chunk)); },
     finish() {
       scan(decoder.end());
@@ -111,7 +137,10 @@ export function codexRequestReader(sessionsDir: string, threadId: string, forked
           const image = images.get(value.image_url);
           if (image) {
             if (value.type === "input_image" || value.type === "output_image") rememberImageDigest(value, image.digest);
-            Object.defineProperty(value, "image_url", { enumerable: true, get: image.read });
+            Object.defineProperty(value, "image_url", { enumerable: true, get() {
+              if (measuring && image.bytes !== undefined) { restored += image.bytes; return ""; }
+              return image.read();
+            }});
           }
         }
         return value;
