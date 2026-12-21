@@ -392,3 +392,44 @@ test("native CLI status can accompany user input but cannot replace or disguise 
     if(completed)assert.ok(!check([u,e],prefix));
   }
 });
+
+test("idle notifications can only be inserted between complete live SSE events",()=>{
+  const turn="01960000-0123-7002-a000-010203040506";
+  const prefix=[firstUser,{type:"message",role:"developer",content:[]}];
+  const history=toolHistory(prefix,"lab","lab:1",undefined,undefined,turn);
+  const stream=responseEvents(history,()=>assert.fail());
+  const draft={type:"custom_tool_call",call_id:"pending",status:"in_progress",name:"exec",id:"draft"};
+  const delta=event("response.custom_tool_call_input.delta",{item_id:"draft",delta:"测试"});
+  assert.equal(stream.canPing(),false);
+  for(const frame of [opened,compactDone(reason),added(draft),delta]){
+    const n=stream.progress(),bytes=Buffer.from(frame.replaceAll("\n","\r\n"));
+    for(const byte of bytes.subarray(0,-1)){
+      stream.push(Buffer.of(byte));
+      assert.equal(stream.canPing(),false);
+    }
+    stream.push(bytes.subarray(-1));
+    assert.ok(stream.canPing());
+    assert.equal(stream.progress(),n+1);
+  }
+  const n=stream.progress();
+  stream.push(Buffer.from(": heartbeat\n\n"));
+  assert.equal(stream.progress(),n);
+  assert.ok(stream.canPing());
+  const steer=stream.native(Date.now());
+  assert.ok(steer);
+  const retry=toolHistory([...prefix,reason],"lab","lab:1",steer,undefined,turn);
+  assert.equal(provesProgress({until:1,steer},retry),false);
+  stream.push(Buffer.from(compactDone({...draft,status:"completed"})));
+  assert.equal(stream.canPing(),false);
+});
+
+test("no idle notification after terminal, error, conflicting or incomplete events",()=>{
+  for(const frames of [": heartbeat\n\n",event("response.created",{response:{}}),start+end,start+start,
+    start+event("response.failed",{}),start+event("error",{}),start+event("response.incomplete",{}),
+    start+added({type:"image_generation_call",id:"img"}),start+"data: {",start+"event: message\n",
+    start+"data: "+JSON.stringify({type:"ping"})+"\n",start+"data: "+("x".repeat(300000))+"\n\n"]){
+    const stream=responseEvents(historyFor([firstUser]),()=>assert.fail());
+    stream.push(Buffer.from(frames));
+    assert.equal(stream.canPing(),false);
+  }
+});

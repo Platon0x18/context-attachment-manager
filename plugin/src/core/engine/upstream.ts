@@ -135,6 +135,7 @@ export function connectWebSocket(target: Target, signal: AbortSignal) {
 // Per-request counters only. Never retain an Error, body, host or headers here.
 const policy = new AdaptiveUpload();
 export type SetupTrace = {
+  idlePings?: number; idleMs?: number;
   limit?: number; sentBytes?: number; writeMs?: number; protocol?: "http/1.1" | "h2";
   media?: string; proof?: string; choice?: "normal" | "size" | "cooldown" | "image" | "dedicated"; attempts: number; stage: "connect" | "dispatch" | "headers" | "refused"; lastFailure?: string; budget?: number; phase?: string; failedAt?: string; proxy?: boolean };
 

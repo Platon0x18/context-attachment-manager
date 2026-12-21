@@ -24,11 +24,14 @@ export function networkPanel(root: string) {
       r.result = error === "cam_request_in_progress" ? "Запрос уже выполняется" :
         !r.trace.attempts ? "Повтор остановлен" : error === "cam_not_delivered" ? "Не доставлено" :
         error === "cam_outcome_unknown" ? "Исход неизвестен" : error === "cam_missing_completion" ? "Нет финала SSE" :
+        error === "client closed before the response ended" && status === 200 &&
+        (r.trace.proof === "terminal" || r.trace.proof === "no-call" || r.trace.proof === "compaction") ?
+          "Клиент закрыл поток после финала" :
         error ? "Прервано" : status >= 400 ? "Ошибка сервиса" : r.trace.attempts > 1 ? "Связь восстановлена" : "Готово";
     },
     html() {
       const recent = [...rows.values()].reverse();
-      const issues = recent.slice(0,10).filter(r=>r.trace.lastFailure || r.result && r.result !== "Готово").length;
+      const issues = recent.slice(0,10).filter(r=>r.trace.lastFailure || r.result && r.result !== "Готово" && r.result !== "Клиент закрыл поток после финала").length;
       let progress = "Нет контрольных точек";
       try {
         const {done,total,state} = JSON.parse(readFileSync(join(root,"job-progress.json"),"utf8"));
