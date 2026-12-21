@@ -32,6 +32,7 @@ async function trial(mode,port){
   const sawLate=Promise.withResolvers(), closed=Promise.withResolvers();
   const stopped=Promise.withResolvers();
   let originalTurn;
+  const paired=mode.includes("paired");
   const agents=mode.includes("agents"), batch=mode.includes("mailbox");
   const clock=mode.includes("clock");
   const sessions=mode.includes("sessions");
@@ -176,7 +177,8 @@ async function trial(mode,port){
         const message=input.at(-1-Number(clock)-Number(sessions));
         if(agents){
           const mail=input.filter(x=>x.type==="agent_message");
-          assert.equal(mail.length,batch?3:1);
+          assert.equal(mail.length,paired?2:batch?3:1);
+          if(paired)assert.deepEqual(mail.map(m=>m.content[1]?.encrypted_content),["opaque-3000","opaque-8000"]);
           assert.equal(mail[0].author,"/root/worker");
           if(batch)assert.equal(input.at(-2).role,"user");
         }else assert.equal(message.role,"user");
@@ -292,13 +294,14 @@ async function trial(mode,port){
             if(at>=0){
               const user=body.input[at], meta=user.internal_chat_message_metadata_passthrough;
               const mail=delay=>{
+                const content=paired?[...user.content,{type:"encrypted_content",encrypted_content:"opaque-"+delay}]:user.content;
                 const stamp=(Math.floor(meta.create_time*1000)-delay).toString(16).padStart(12,"0");
                 return {type:"agent_message",id:"amsg_"+stamp.slice(0,8)+"-"+stamp.slice(8)+"-7123-9000-abcdefabcdef",
-                  author:"/root/worker",recipient:"/root",content:user.content,
+                  author:"/root/worker",recipient:"/root",content,
                   internal_chat_message_metadata_passthrough:{turn_id:meta.turn_id,create_time:meta.create_time,
-                    content_item_metadata:[{provenance:{type:"tool",namespace:"collaboration"}}]}};
+                    content_item_metadata:content.map(()=>({provenance:{type:"tool",namespace:"collaboration"}}))}};
               };
-              body.input.splice(at,1,...(batch?[mail(3000),mail(8000),user,mail(100)]:[mail(3000)]));
+              body.input.splice(at,1,...(paired?[mail(3000),mail(8000)]:batch?[mail(3000),mail(8000),user,mail(100)]:[mail(3000)]));
             }
             bytes=Buffer.from(JSON.stringify(body));
             delete headers["content-encoding"];delete headers["transfer-encoding"];
@@ -422,6 +425,7 @@ await run(trial, [
   "steer-native-after-interrupt-bare-reason-custom",
   "steer-native-after-agents-bare-reason-custom",
   "steer-native-after-agents-mailbox-partial",
+  "steer-native-after-agents-paired-bare-reason-custom",
   "steer-native-after-agents-late-kept-comment",
   "steer-native-after-late",
   "steer-native-after-late-comment",

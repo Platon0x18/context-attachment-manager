@@ -52,7 +52,7 @@ import { uploadLimit } from "./core/engine/adaptive.ts";
 import { networkPanel } from "./core/engine/network-panel.ts";
 import { BodyTooLarge, readManagedBody, requestLimit } from "./core/engine/request-body.ts";
 import { isEntryPoint } from "./core/entry.ts";
-import { nativeSteer, inspectEncodedSSE, responseEvents, toolHistory, provesProgress, type Fence } from "./core/engine/continuation.ts";
+import { agentContent, nativeSteer, inspectEncodedSSE, responseEvents, toolHistory, provesProgress, type Fence } from "./core/engine/continuation.ts";
 import { LruCache } from "./core/memory.ts";
 import { migrateDataOnce } from "./core/migrate-data.ts";
 import { claudeRequestStatsDirOf, claudeSelectionDirOf, dataDir, pixelCacheDirOf, selectionDirOf } from "./core/paths.ts";
@@ -141,7 +141,8 @@ function onlyText(json: Json) {
     parts.every(p => (p?.type === "input_text" || p?.type === "output_text") && typeof p.text === "string" && !("image_url" in p)));
   return json.input.every((item: Json) => {
     switch (item?.type) {
-      case "agent_message": case "message": return text(item.content);
+      case "agent_message": return agentContent(item.content);
+      case "message": return text(item.content);
       case "function_call_output": case "custom_tool_call_output": return text(item.output);
       case "reasoning": case "configuration_update": case "function_call": case "custom_tool_call":
       case "additional_tools": return item.image_url == null && item.result == null;

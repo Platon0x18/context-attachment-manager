@@ -941,7 +941,8 @@ test("bounded pings keep the same POST alive without changing framed, encoded or
   assert.deepEqual(sequence,[]);
 });
 
-for(const agent of [false,true]) test("late reasoning allows one concurrent native delivery: "+(agent?"agent":"user"), async t => {
+for(const kind of ["user","agent","multipart"]) test("late reasoning allows one concurrent native delivery: "+kind, async t => {
+  const agent=kind!=="user";
   const turnId="01960000-0123-7002-a000-010203040506";
   const initial:unknown[]=[{type:"message",role:"user",id:"msg_01960000-0001-7111-b000-010203040506",content:[{type:"input_text",text:"start"}]}];
   if(agent)initial.push(
@@ -967,9 +968,10 @@ for(const agent of [false,true]) test("late reasoning allows one concurrent nati
   stream.on("data",b=>{received+=b;if(received.endsWith("data: {"))arrived.resolve()});
   const now=Date.now(),h=now.toString(16).padStart(12,"0");
   const next=agent ? {type:"agent_message",author:"/root/job",recipient:"/root",
-    id:"amsg_01960000-0001-7111-b000-010203040506",content:[{type:"input_text",text:"done"}],
+    id:"amsg_01960000-0001-7111-b000-010203040506",content:[{type:"input_text",text:"done"},
+      ...(kind==="multipart"?[{type:"encrypted_content",encrypted_content:"opaque"}]:[])],
     internal_chat_message_metadata_passthrough:{turn_id:turnId,create_time:now/1000,
-      content_item_metadata:[{provenance:{type:"tool",namespace:"collaboration"}}]}} :
+      content_item_metadata:Array(kind==="multipart"?2:1).fill({provenance:{type:"tool",namespace:"collaboration"}})}} :
     {...initial[0] as object,id:"msg_"+h.slice(0,8)+"-"+h.slice(8)+"-7abc-b000-000000000001",
     content:[{type:"input_text",text:"new message"}],internal_chat_message_metadata_passthrough:{
       turn_id:turnId,create_time:now/1000,content_item_kinds:["user.text"],content_item_metadata:[{provenance:{type:"user"}}]}};

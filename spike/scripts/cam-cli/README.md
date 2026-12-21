@@ -64,8 +64,8 @@ CAM checks every POST independently. Image uploads, images returned by tools, ho
 
 ## Collaboration and profile isolation
 
-Run `node spike/scripts/cam-cli/steer.mjs steer-native-after-agents-bare-reason-custom steer-native-after-agents-mailbox-partial steer-native-after-agents-late-kept-comment`.
-The real client calls a local test tool and steers a live stream. Only these fixtures use a relay to substitute synthetic collaboration items in the recorded wire format. No agent is launched. Each accepted POST must reach the responder exactly once. The unit and HTTP suites cover altered prefixes, wrong senders, expired messages, ambiguous or missing delivery records, and concurrent duplicate submissions.
+Run `node spike/scripts/cam-cli/steer.mjs steer-native-after-agents-bare-reason-custom steer-native-after-agents-mailbox-partial steer-native-after-agents-paired-bare-reason-custom steer-native-after-agents-late-kept-comment`.
+The real client calls a local test tool and steers a live stream. Only these fixtures use a relay to substitute synthetic collaboration items in the recorded wire format. The paired case checks two queued messages with text and opaque content in each. No agent is launched. Each accepted POST must reach the responder exactly once. The unit and HTTP suites cover altered prefixes, wrong senders, expired messages, ambiguous or missing delivery records, and concurrent duplicate submissions.
 
 Run `node spike/scripts/cam-cli/profile.mjs` to check direct and profiled requests in separate Codex CLI processes with disposable data. The test runs against loopback endpoints and uses dummy credentials. `node spike/scripts/cam-cli/visual.mjs generate-profile` checks the last three verified generations plus the reference without a thread selection file.
 

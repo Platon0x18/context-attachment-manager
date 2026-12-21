@@ -111,14 +111,25 @@ function spawned(input: Item[], end: number) {
   return agents;
 }
 
-function agentText(item: Item, meta: Item) {
+// Codex AgentMessageInputContent is an array of text and opaque parts.
+// Validate the union and provenance per part. Never interpret, log or
+// rewrite private content, or use its presence alone as progress.
+export function agentContent(content: unknown): boolean {
+  return Array.isArray(content) && content.length > 0 && content.every(part => {
+    if (!part || typeof part !== "object" || Object.keys(part).length !== 2) return false;
+    if (part.type === "input_text") return typeof part.text === "string";
+    return part.type === "encrypted_content" && typeof part.encrypted_content === "string" &&
+      part.encrypted_content.length > 0;
+  }) && content.some(part => part.type === "encrypted_content" || part.text.trim().length > 0);
+}
+
+function agentDelivery(item: Item, meta: Item) {
   const parts = meta.content_item_metadata;
   return agentPath(item.author) && agentPath(item.recipient) && item.author !== item.recipient &&
     item.role == null && item.output == null && item.status == null && item.tool_calls == null &&
-    Array.isArray(item.content) && item.content.length === 1 && item.content[0]?.type === "input_text" &&
-    typeof item.content[0].text === "string" && item.content[0].text.trim().length > 0 &&
-    item.content[0].image_url == null && Array.isArray(parts) && parts.length === 1 &&
-    parts[0]?.provenance?.type === "tool" && parts[0].provenance.namespace === "collaboration";
+    Array.isArray(item.content) && agentContent(item.content) && Array.isArray(parts) &&
+    parts.length === item.content.length && parts.every(p =>
+      p?.provenance?.type === "tool" && p.provenance.namespace === "collaboration");
 }
 
 // Up to 32 native deliveries, followed only by known status records.
@@ -151,7 +162,7 @@ function nativeMessages(input: Item[], first: number, proof: Native, omittedFrom
       if (item.status != null || item.output != null || item.tool_calls != null) return "item";
     }
     if (agent) {
-      if (statuses.size || i - first >= 32 || !agentText(item, meta)) return "agent";
+      if (statuses.size || i - first >= 32 || !agentDelivery(item, meta)) return "agent";
       agents ??= spawned(input, first);
       const author = item.author as string;
       if (!agents.has(author) || author.slice(0,author.lastIndexOf("/")) !== item.recipient) unbound.push(item);
