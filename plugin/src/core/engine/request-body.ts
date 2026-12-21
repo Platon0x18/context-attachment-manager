@@ -27,7 +27,7 @@ type IncomingBody = { streamed: false; original: Buffer; decoded: Buffer | null;
 const join = (parts: Buffer[]) => parts.length === 1 ? parts[0] : Buffer.concat(parts);
 
 export async function readManagedBody(req: IncomingMessage, encoding: string | undefined, limit: number,
-  count: (bytes: number) => void, startReader?: () => Reader): Promise<IncomingBody> {
+  count: (bytes: number) => void, startReader?: () => Reader | undefined): Promise<IncomingBody> {
   const identity = !encoding || encoding === "identity";
   const decoder = encoding === "gzip" ? zlib.createGunzip() : encoding === "br" ? zlib.createBrotliDecompress()
     : encoding === "zstd" ? zlib.createZstdDecompress() : null;
@@ -51,8 +51,13 @@ export async function readManagedBody(req: IncomingMessage, encoding: string | u
     // streaming starts, release both representations and forbid fallback to the raw request.
     if (!reader && startReader && size > STREAM_AFTER) {
       reader = startReader();
-      for (const part of decoded) reader.write(part);
-      raw.length = decoded.length = 0;
+      if (reader) {
+        for (const part of decoded) reader.write(part);
+        raw.length = decoded.length = 0;
+      } else {
+        // A deferred selection check opted out. Retain the original bytes.
+        startReader = undefined;
+      }
     }
     if (reader) reader.write(chunk);
     else decoded.push(chunk);

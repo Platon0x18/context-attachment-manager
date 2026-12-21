@@ -55,3 +55,9 @@ For guarded HTTP/1.1 Responses POSTs with a known Content-Length, CAM feeds larg
 The steering suite includes four races with delayed cancellation. A loopback relay holds the old connection open until the real Codex client submits its next POST. The fixture then finishes a reasoning or commentary item before CAM sees the close. The relay forwards the client body unchanged. These cases run with Codex CLI 0.179.0 and the 0.179.0-alpha.5.1 executable bundled with Desktop. Put the desired binary first on PATH.
 
 CAM can record `user-before-output` when a verified native user message was created during the open stream and strictly before all missing trailing reasoning or commentary items arrived. The guard checks both the user ID timestamp and the creation time, the turn and window, the immutable request prefix and every retained item. A changed output, a tool result or an automatic reconnect without user input cannot use this path. The guard stores up to four output timestamps alongside the existing fingerprints.
+
+## Plain text on the HTTP route
+
+A guarded Codex chat can use the shared endpoint before it has any attachments. For ordinary buffered text in the initial native window, CAM records `textPass: true` and forwards the original request bytes. This path skips selection, image indexing, feature instructions and re-encoding. Transport checks for interrupted requests, duplicate delivery and live streams still run. The routing setting applies to the whole profile.
+
+CAM checks every POST independently. Image uploads, images returned by tools, hosted image results, compaction, forks, transfers and unrecognized items use the regular path. A large streaming request may require the index even when its opening items are text. A compacted window can contain pinned images absent from the visible input. The HTTP test verifies unchanged plain and Zstandard bodies, the first tool image, and recovery of a pinned original after compaction.

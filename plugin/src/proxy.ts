@@ -118,6 +118,24 @@ export function forwardHeaders(headers: IncomingHttpHeaders, upstream = UPSTREAM
   return out;
 }
 
+// A fresh native window carries the complete input. Inspect structure only:
+// words such as "image" in a prompt or a tool description are not attachments.
+// Unknown items, compaction and deferred history stay on the normal path.
+function onlyText(json: Json) {
+  if (json.previous_response_id || json.conversation || !Array.isArray(json.input) || !json.input.length) return false;
+  const text = (parts: unknown) => typeof parts === "string" || (Array.isArray(parts) &&
+    parts.every(p => (p?.type === "input_text" || p?.type === "output_text") && typeof p.text === "string" && !("image_url" in p)));
+  return json.input.every((item: Json) => {
+    switch (item?.type) {
+      case "message": return text(item.content);
+      case "function_call_output": case "custom_tool_call_output": return text(item.output);
+      case "reasoning": case "configuration_update": case "function_call": case "custom_tool_call":
+      case "additional_tools": return item.image_url == null && item.result == null;
+      default: return false;
+    }
+  });
+}
+
 // Metadata only: counts and sizes, never text or image content.
 export function describeBody(path: string, json: Json): Json {
   if (/\/responses$/.test(path)) {
@@ -562,7 +580,14 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
       const sender = peer ?? (platform === "antigravity" && req.method === "POST" ? handoff.google.peer(route,req.headers,json) : null);
       return sender && retiredAt === null && !previousWriterAlive() ? handoff.prepare(sender,json,false,available) : null;
     };
-    const rewrite = platform === "codex" && req.method === "POST" && /\/responses(\/compact)?$/.test(path) && needsRewrite(identity.threadId, selectionDir, sessionsDir, identity.forkedFrom);
+    const codexPost = platform === "codex" && req.method === "POST" && /\/responses(\/compact)?$/.test(path);
+    // Delay all selection/rollout reads on ordinary native requests. Recheck
+    // each POST so the first uploaded or tool-generated image opts in immediately.
+    const fresh = codexPost && guarded && !imageRequest && !!identity.threadId && !!identity.turnId &&
+      identity.windowId === identity.threadId + ":0" && !identity.forkedFrom && !identity.parentThreadId && !identity.subagentKind;
+    let selected: boolean | undefined;
+    const selectionNeeded = () => selected ??= needsRewrite(identity.threadId, selectionDir, sessionsDir, identity.forkedFrom);
+    const rewrite = codexPost && (fresh || selectionNeeded());
     const resumeGroups = rewrite && !!identity.threadId && !!identity.turnId && !identity.forkedFrom &&
       route.host === UPSTREAM_HOST && !route.platform && path === CODEX_BASE + "responses" &&
       wsRecovery.imageTurn(identity.threadId) === identity.turnId;
@@ -592,6 +617,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     const dumpName = (suffix: string) => join(dumpDir!, `${new Date(started).toISOString().replaceAll(":", "-")}-${id}${suffix}`);
     let decodedBytes: number | null = null;
     let details: Json = {};
+    let textPass = false;
     let imageSizes: Record<string, number> | null = null;
     let resolveSizes: ReturnType<typeof prepareClaudeImageSizes> | undefined;
     // Keep only the counters and image references needed when the response ends.
@@ -605,7 +631,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
       try {
         if (!json) throw new Error("unparsed");
         details = describeBody(path, json);
-        if (/\/responses$/.test(path) && Array.isArray(json.input)) imageSizes = imageSizesOf(json.input);
+        if (!textPass && /\/responses$/.test(path) && Array.isArray(json.input)) imageSizes = imageSizesOf(json.input);
         if (claudeSession && Array.isArray(json.messages)) resolveSizes = prepareClaudeImageSizes(json.messages);
         if (dumpDir && (/\/responses$/.test(path) || path === "/v1/messages")) {
           mkdirSync(dumpDir, { recursive: true });
@@ -752,7 +778,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
           if (sentJson) writeFileSync(dumpName(".sent.json"), JSON.stringify({ path, body: redactImages(sentJson) }, null, 2));
         } catch { /* optional diagnostics */ }
       }
-      if (observeInput && body && rewrite && /\/responses$/.test(path)) {
+      if (observeInput && body && rewrite && !textPass && /\/responses$/.test(path)) {
         const json = raw?.toString("utf8") ?? JSON.stringify((await parseBodyAsync(body, encoding)).parsed?.json);
         if (json) observeInput(json);
       }
@@ -1027,7 +1053,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
         let codex: ReturnType<typeof codexRequestReader> | undefined;
         let gemini: ReturnType<typeof antigravityRequestReader> | undefined;
         const incoming = await readManagedBody(req, encoding, limit, bytes => { requestBytes = bytes; },
-          rewrite ? () => (codex = codexRequestReader(sessionsDir, identity.threadId!, identity.forkedFrom))
+          rewrite ? () => selectionNeeded() ? (codex = codexRequestReader(sessionsDir, identity.threadId!, identity.forkedFrom)) : undefined
             : antigravity ? () => (gemini = antigravityRequestReader()) : undefined);
         if (res.destroyed) return;
         if (incoming.streamed) {
@@ -1087,8 +1113,12 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
         ({ decoded, parsed } = needsMeasure ? await parseBodyAsync(original, encoding) : { decoded: null, parsed: null });
       }
       if (res.destroyed) return;
+      // No image indexing, feature instructions, JSON reserialization or
+      // recompression. Keep transport-level duplicate suppression and cancellation.
+      textPass = !!(fresh && !resumeGroups && !peer && parsed && onlyText(parsed.json));
+      if (textPass) extra.textPass = true;
       if (managed || needsMeasure) measure(decoded?.length ?? null, parsed?.json ?? null);
-      if (!managed) {
+      if (!managed || textPass || (fresh && !selectionNeeded())) {
         void send([{ kind: "plain", body: hasBody ? original : null, report: null, edited: false }], null);
         return;
       }

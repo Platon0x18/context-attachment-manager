@@ -118,6 +118,10 @@ async function trial(mode,port) {
       assert.equal(status,"completed");assert(seen);
       await wait(180);
     }
+    const opening=rows().filter(r=>r.threadId===tid&&r.turnId!==turnId).sort((a,b)=>a.id-b.id);
+    assert.equal(opening.length,2);
+    assert(opening[0].textPass && !opening[0].rewrite);
+    assert(!opening[1].textPass && opening[1].rewrite?.images>0);
     const posts=rows().filter(r=>r.threadId===tid&&r.turnId===turnId).sort((a,b)=>a.id-b.id);
     if(process.env.DETAIL)console.log('last',posts.at(-1)?.rewrite);
     assert.equal(called.length,steps.length+1);assert.equal(first,2);
@@ -138,7 +142,7 @@ async function trial(mode,port) {
       assert(r.decodedBytes>256*1024**2 && r.rewrite.indexedImageBytes>0 && r.rewrite.decodedAfter<50*1024**2);
     }
     if(generate)assert.equal(posts.at(-1).rewrite.visualWindow.details.filter(x=>x.reason==="olderGeneration").length,2);
-    console.log(JSON.stringify({mode,first,posts:posts.length,toolCalls:called.length,reply:"VISUAL_OK",count,actual:actual.map(x=>x.length),last:actual.at(-1),window:posts.at(-1)?.rewrite?.visualWindow,pass:true}));
+    console.log(JSON.stringify({mode,first,textPass:opening[0].textPass,firstImages:opening[1].rewrite.images,posts:posts.length,toolCalls:called.length,reply:"VISUAL_OK",count,actual:actual.map(x=>x.length),last:actual.at(-1),window:posts.at(-1)?.rewrite?.visualWindow,pass:true}));
     if(before)assert(actual.at(-1).length>=count);
   }finally{
     if(child&&child.exitCode===null){const end=once(child,"exit");child.kill();await end}

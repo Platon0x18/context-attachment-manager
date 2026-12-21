@@ -329,7 +329,7 @@ async function trial(mode,port){
     await wait(130);
     if(problem)throw problem;
     const posts=rows().filter(r=>r.threadId===threadId);
-    const ordered=!late || (posts[pre+1]?.steerProof==="user-before-output" &&
+    const ordered=!late || (posts.every(x=>x.textPass && !x.rewrite) && posts[pre+1]?.steerProof==="user-before-output" &&
       posts[pre]?.setupTrace.proof==="steer-native" && posts[pre+1].inputItems===posts[pre].inputItems+1+Number(mode.includes("kept")));
     const pass=series?status==="completed" && seenAnswer && seen.length===schedule.length && calls.length===3 &&
       !queued.length && idsSeen.size===13 && (control ? !posts.length : posts.length===seen.length &&
@@ -341,7 +341,7 @@ async function trial(mode,port){
           posts[pre+1].steerProof===(sessions?"user-sessions":"user-clock"))) &&
         posts.filter(p=>p.setupTrace.proof==="compaction").length===compactions &&
         posts.every(p=>p.status===200 && p.setupTrace.attempts===1));
-    console.log(JSON.stringify({mode,pass,userMessages:idsSeen.size,toolCalls:calls.length,steered,status,seenAnswer,accepted:seen.length+compactions,compactions,...(late?{proof:posts[pre+1]?.steerProof,declined:posts[pre+1]?.steerDeclined,counts:posts.map(p=>p.inputItems)}:{}),cam:summarize(posts)}));
+    console.log(JSON.stringify({mode,pass,textPass:posts.filter(p=>p.textPass).length,userMessages:idsSeen.size,toolCalls:calls.length,steered,status,seenAnswer,accepted:seen.length+compactions,compactions,...(late?{proof:posts[pre+1]?.steerProof,declined:posts[pre+1]?.steerDeclined,counts:posts.map(p=>p.inputItems)}:{}),cam:summarize(posts)}));
     if(!pass)process.exitCode=1;
   }finally{
     if(client&&client.exitCode===null){const end=once(client,"exit");client.kill();await end}
