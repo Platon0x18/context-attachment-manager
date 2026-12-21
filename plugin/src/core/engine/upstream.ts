@@ -13,6 +13,7 @@
 // retries).
 
 import { setTimeout as sleep } from "node:timers/promises";
+import { spawn, type ChildProcess } from "node:child_process";
 import http from "node:http";
 import http2 from "node:http2";
 import type net from "node:net";
@@ -20,6 +21,40 @@ import { PassThrough, type Readable } from "node:stream";
 import type tls from "node:tls";
 import { AdaptiveUpload } from "./adaptive.ts";
 import { connectUpstream, HOP_BY_HOP } from "./transport.ts";
+
+// An idle Mac can suspend both the response stream and concurrent uploads.
+// Hold one idle-only assertion while guarded Codex requests are in flight.
+// Never keep the display awake or change system preferences. The OS also
+// releases the assertion on engine exit. Bound each request in case it hangs.
+let assertion: ChildProcess | undefined;
+let holders = 0;
+export function holdIdleSleep() {
+  if (!assertion) {
+    try {
+      const child = spawn("/usr/bin/caffeinate", ["-i", "-w", String(process.pid)], {stdio:"ignore", env:{}});
+      assertion = child;
+      const forget = () => { if (assertion === child) assertion = undefined; };
+      child.once("error", forget);
+      child.once("exit", forget);
+      child.unref();
+    } catch { /* Power management is best effort and must never block forwarding. */ }
+  }
+  holders++;
+  let released = false;
+  function release() {
+    if (released) return;
+    released = true;
+    clearTimeout(limit);
+    if (--holders === 0) {
+      const child = assertion;
+      assertion = undefined;
+      child?.kill();
+    }
+  }
+  const limit = setTimeout(release, 30 * 60_000);
+  limit.unref();
+  return release;
+}
 
 export type Via = { host: string; port: number } | null;
 export type Target = { host: string; port: number; secure: boolean; via: Via };

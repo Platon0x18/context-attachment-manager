@@ -741,13 +741,14 @@ for (const coding of ["plain","gzip","corrupt"]) test("guarded compaction and on
   assert.deepEqual(accepted,coding==="corrupt"?["tool","compact"]:["tool","compact","next"]);
 });
 
-for (const kind of ["client","upstream","eof","tool","encoded"]) test("turn/steer HTTP "+kind, async t => {
+for (const kind of ["client","upstream","eof","tool","encoded","draft","draft-error"]) test("turn/steer HTTP "+kind, async t => {
   const first={type:"message",role:"user",id:"msg_01a296ce-5969-7652-b2b8-28c709e273cf",content:[{type:"input_text",text:"initial"}]};
   const next={...first,id:"msg_01a296ce-5a27-7d40-ba3a-afe54672a1eb",content:[{type:"input_text",text:"steer"}]};
   const reason={type:"reasoning",id:"rs_test",encrypted_content:"synthetic"};
+  const draft=kind.startsWith("draft");
   const progress=[first,reason,next];
   const sse=(type:string,data:object)=>"data: "+JSON.stringify({type,...data})+"\n\n";
-  const opened=sse("response.created",{response:{id:"r"}});
+  const opened=sse("response.created",{response:{id:"r",...(draft?{status:"in_progress",output:[]}:{})}});
   const pending=opened+sse("response.output_item.done",{item:reason});
   let accepted=0;
   const gone=Promise.withResolvers<void>();
@@ -757,9 +758,9 @@ for (const kind of ["client","upstream","eof","tool","encoded"]) test("turn/stee
     if(accepted===1){
       res.on("close",()=>gone.resolve());
       res.writeHead(200,kind==="encoded"?{"content-encoding":"gzip"}:{});
-      res.write(kind==="encoded"?gzipSync(pending):pending+(kind==="tool"?
+      res.write(kind==="encoded"?gzipSync(pending):pending+(draft?sse("response.output_item.added",{item:{id:"ctc_draft",type:"custom_tool_call",name:"draft",call_id:"call_new",status:"in_progress"}}):kind==="tool"?
         sse("response.output_item.added",{item:{id:"fc_1",type:"function_call",call_id:"call_1"}}):""));
-      if(kind==="upstream")setTimeout(()=>res.destroy(),60);
+      if((kind==="upstream" || kind==="draft-error"))setTimeout(()=>res.destroy(),60);
       if(kind==="eof")res.end();
       return;
     }
@@ -772,19 +773,24 @@ for (const kind of ["client","upstream","eof","tool","encoded"]) test("turn/stee
     return r.statusCode;
   };
   const stream=await guardedResponse(port,"steering",[first],"responses",3);
-  if(kind==="upstream")await assert.rejects(buffer(stream));
+  if((kind==="upstream" || kind==="draft-error"))await assert.rejects(buffer(stream));
   else if(kind==="eof")await buffer(stream);
   else {await new Promise<void>(resolve=>stream.once("data",()=>resolve()));stream.destroy();}
   await bounded(gone.promise,"upstream did not close");
   assert.equal(await send([first]),400);
   assert.equal(await send([first,next]),400);
+  if(draft){
+    assert.equal(await send(progress),400);
+    const hex=Date.now().toString(16).padStart(12,"0");
+    next.id="msg_"+hex.slice(0,8)+"-"+hex.slice(8)+"-7001-a000-010203040506";
+  }
   assert.equal(await send(progress,4),400);
   assert.equal(await send([first,{...reason,id:"wrong"},next]),400);
   assert.deepEqual((await Promise.all([send(progress),send(progress),send(progress)])).sort(),
-    kind==="client"?[200,400,400]:[400,400,400]);
+    (kind==="client" || kind==="draft")?[200,400,400]:[400,400,400]);
   assert.equal(await send(progress),400);
   assert.equal(await send([first]),400);
-  assert.equal(accepted,kind==="client"?2:1);
+  assert.equal(accepted,(kind==="client" || kind==="draft")?2:1);
 });
 
 for(const variant of ["verified","unknown","wrong-call","early-eof","changed-window"]) test("post-tool steer gate: "+variant,async t=>{

@@ -265,3 +265,55 @@ for(const type of ["function_call","custom_tool_call"]) test("turn/steer after a
   for(const bad of [[firstUser,o],[firstUser,c],[firstUser,c,{...o,isError:true}],[firstUser,c,{...o,status:"in_progress"}],
     [firstUser,c,o,o],[firstUser,c,{...o,output:null}],[firstUser,c,{...o,call_id:"other"}],[c,o]])assert.ok(!pending(steerStart,bad));
 });
+
+function clientUser(ms: number) {
+  const hex = ms.toString(16).padStart(12,"0");
+  return {...steeringUser,id:"msg_"+hex.slice(0,8)+"-"+hex.slice(8)+"-7001-a000-aabbccddeeff"};
+}
+for (const type of ["custom_tool_call","function_call"]) test("native steer during a draft "+type,()=>{
+  const initial=[firstUser,{type:"configuration_update",reasoning:{effort:"low"}}];
+  const now=Date.now();
+  const next=clientUser(now);
+  const draft={type,call_id:"call_new",id:"draft",name:"lab",status:"in_progress"};
+  const deltaType=type==="function_call"?"response.function_call_arguments.delta":"response.custom_tool_call_input.delta";
+  const delta=event(deltaType,{item_id:draft.id,delta:"{"});
+  const proof=(s:string,source:unknown[]=initial)=>{
+    const events=responseEvents(historyFor(source),()=>assert.fail());
+    for(const b of Buffer.from(s))events.push(Buffer.of(b));
+    return events.steer(false,now-10);
+  };
+  const stream=opened+compactDone(reason)+added(draft);
+  const steer=proof(stream+delta);
+  assert.ok(steer);
+  const ok=(seq:unknown[],w=0)=>provesProgress({until:1,steer},toolHistory(seq,"lab","lab:"+w,steer));
+  const prefix=[...initial,reason];
+  assert.ok(ok([...prefix,next]));
+  assert.ok(!ok([...prefix,next],1));
+  for(const seq of [initial,prefix,[...prefix,firstUser],[...initial,next],[...prefix,next,next],
+    [...prefix,clientUser(now-1000)],[...prefix,clientUser(now+60000)],[...prefix,draft,next],
+    [firstUser,{type:"configuration_update"},reason,next],[...prefix,trigger],[...prefix,{...next,id:"bad"}]])assert.ok(!ok(seq));
+  for(const bad of [stream+end,stream+added(draft),stream+compactDone(draft),stream+event("response.failed",{}),
+    stream+event(deltaType,{item_id:"other",delta:"x"}),stream+event("tool.unrelated",{}),stream+"data: {",
+    opened+added({...draft,type:"image_generation_call"}),opened+added({...draft,status:"completed"}),
+    opened+added({...draft,call_id:""}),opened+added({...draft,id:firstUser.id})])assert.equal(proof(bad),undefined);
+  assert.equal(proof(stream,[{...call,call_id:"call_new"},{...result,call_id:"call_new"},...initial]),undefined);
+  assert.equal(proof(stream,[initial[1]]),undefined);
+});
+
+test("only a verified compacted window with matching completed outputs can compact again",()=>{
+  const prefix=[firstUser,marker];
+  const ev=responseEvents(historyFor(prefix,1),()=>assert.fail());
+  ev.push(Buffer.from(opened+compactDone(reason)));
+  const now=Date.now();
+  assert.equal(ev.steer(false,now),undefined);
+  const steer=ev.steer(false,now,true);
+  assert.ok(steer);
+  const ok=(seq:unknown[],w=1)=>provesProgress({until:1,steer},toolHistory(seq,"lab","lab:"+w,steer));
+  const full=[...prefix,reason,trigger];
+  assert.ok(ok(full));
+  assert.ok(ok([...prefix,reason,clientUser(now)]));
+  assert.ok(!ok(full,2));
+  for(const seq of [prefix,[...prefix,trigger],[...prefix,reason], [...prefix,reason,{...trigger,extra:true}],
+    [...full,trigger],[firstUser,{...marker,encrypted_content:"other"},reason,trigger],
+    [...prefix,{...reason,id:"other"},trigger]])assert.ok(!ok(seq));
+});

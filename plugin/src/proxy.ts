@@ -47,7 +47,7 @@ import { pruneDiskCaches, prunePlatformOrphans } from "./core/disk-cache.ts";
 import { REMEMBERED, type SentPrefix } from "./adapters/protocols/anthropic-messages/cache.ts";
 import { readThinkingRecord, recordSent, writeThinkingRecord, type ThinkingRecord } from "./adapters/protocols/anthropic-messages/thinking.ts";
 import { decodeBodyAsync, encodeBodyAsync, HOP_BY_HOP, log, outboundProxy, ownRequest, parseBodyAsync, readSystemProxyAsync, redactImages, type ParsedBody } from "./core/engine/transport.ts";
-import { connectWebSocket, sendUpstream, type SetupTrace } from "./core/engine/upstream.ts";
+import { holdIdleSleep, connectWebSocket, sendUpstream, type SetupTrace } from "./core/engine/upstream.ts";
 import { uploadLimit } from "./core/engine/adaptive.ts";
 import { networkPanel } from "./core/engine/network-panel.ts";
 import { BodyTooLarge, readManagedBody, requestLimit } from "./core/engine/request-body.ts";
@@ -212,9 +212,9 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
   const network = networkPanel(root);
   const limitBytesH1 = stopReplay ? uploadLimit(root) : 0;
   const interrupted = new LruCache<Fence>(256);
-  // Completed plain SSE tool calls, scoped to the immediate next POST.
+  // Completed plain SSE tool calls and compaction checkpoints, scoped to the immediate next POST.
   // Never cache an input body, user text, tool arguments or results.
-  const lastTools = new LruCache<Fence>(256);
+  const lastProgress = new LruCache<Fence>(256);
   // Keep an extra entry only while this exact request is in flight.
   const activeBodies = new Set<string>();
   // Compare consecutive wire bodies only within a turn. No digest or key in logs.
@@ -526,6 +526,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     let continuing = false;
     let steering: (() => Fence["steer"]) | undefined;
     let previousTool = false;
+    let previousCheckpoint = false;
     let reserved: Fence | undefined;
     let activeBody: string | undefined;
     // Restore only if this request still owns the reservation.
@@ -663,7 +664,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
           rememberInterruption();
           if (proof && fence && activeFence() === fence && !fence.calls && !fence.checkpoint) {
             fence.steer = proof;
-            setupTrace.proof = proof.afterResult ? "steer-after-tool" : "steer-candidate";
+            setupTrace.proof = proof.since !== undefined ? "steer-live" : proof.afterResult ? "steer-after-tool" : "steer-candidate";
           }
         }
         if (setupTrace?.stage === "connect" || setupTrace?.stage === "refused") restoreProof();
@@ -775,11 +776,13 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
         interrupted.set(turnKey!, fence);
       }
       if (turnKey) {
-        const priorTools = prior?.calls ? prior : lastTools.get(turnKey);
+        const priorTools = prior ?? lastProgress.get(turnKey);
+        previousCheckpoint = !!(priorTools?.checkpoint && priorTools.until > performance.now() &&
+          provesProgress(priorTools, history));
         const last = history?.steering?.lastCall;
         previousTool = !!(last && priorTools && priorTools.until > performance.now() &&
           priorTools.toolWindow === history?.window && priorTools.calls?.has(last) && provesProgress(priorTools, history));
-        lastTools.delete(turnKey);
+        lastProgress.delete(turnKey);
       }
       if (key) {
         activeBody = key;
@@ -792,6 +795,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
           previousBody.set(turnKey, digest);
         } else previousBody.delete(turnKey);
       }
+      if (guarded && process.platform === "darwin") res.once("close", holdIdleSleep());
       sendUpstream(target, { method: req.method ?? "GET", path: route.url, headers: outgoing, body }, connecting.signal, setupTrace).then((answer) => {
         // The client can cancel while the request is on its way.
         if (res.destroyed) { attempts.length = 0; answer.cancel(); return; }
@@ -865,7 +869,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
         let encodedCalls: Fence["calls"];
         const events = !imageRequest && turnKey && status >= 200 && status < 300 && (declared || streaming)
           ? responseEvents(history, plain ? rememberInterruption : calls => { encodedCalls = calls; }, setupTrace, !declared) : null;
-        if (plain && streaming && status === 200 && events) steering = () => events.steer(previousTool);
+        if (plain && streaming && status === 200 && events) steering = () => events.steer(previousTool, started, previousCheckpoint);
         const wire = events && !plain ? inspectEncodedSSE(stream, coding, events, Number(headers["content-length"])) : stream;
         wire.on("data", (chunk: Buffer) => {
           if (plain) events?.push(chunk);
@@ -883,12 +887,15 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
           // Only the owner of a consumed proof may arm a single continuation.
           // Wait for a clean EOF, including the decoder trailer when compressed.
           const checkpoint = events?.checkpoint();
+          if (checkpoint && !continuing && plain && streaming && status === 200 && turnKey && !res.destroyed) {
+            lastProgress.set(turnKey, { until: performance.now() + 300_000, checkpoint });
+          }
           if (checkpoint && continuing && !res.destroyed && fence && !fence.calls && activeFence() === fence) {
             fence.checkpoint = checkpoint;
           }
           if (events && plain && streaming && status === 200 && turnKey && fence?.calls &&
               activeFence() === fence && !res.destroyed) {
-            lastTools.set(turnKey, { until: performance.now() + 300_000, calls: fence.calls, toolWindow: history?.window });
+            lastProgress.set(turnKey, { until: performance.now() + 300_000, calls: fence.calls, toolWindow: history?.window });
           }
           if (events && !continuing && fence && turnKey && activeFence() === fence && !res.destroyed) {
             interrupted.delete(turnKey);

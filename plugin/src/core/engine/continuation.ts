@@ -35,13 +35,31 @@ function windowNumber(thread?: string | null, header?: string | null): number | 
 // new ID, elapsed time or client close alone is never a continuation proof.
 type ImageKey = (part: object) => {contentId: string; mime: string | null} | undefined;
 type Prefix = { window: number; count: number; digest: string };
-type Steer = Prefix & { outputs: string[]; afterResult?: string };
+type Steer = Prefix & { outputs: string[]; afterResult?: string; since?: number; afterCheckpoint?: boolean };
 const userId = /^msg_[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
 function userText(item?: Item) {
   return !!item && item.type === "message" && item.role === "user" && valid(item.id) && userId.test(item.id) &&
     item.call_id == null && Array.isArray(item.content) && item.content.length === 1 &&
     item.content[0]?.type === "input_text" && typeof item.content[0].text === "string" && !!item.content[0].text.trim();
+}
+
+// The local Codex client stamps user items with UUIDv7. In a stream
+// interrupted before any complete marker, require a new ID minted during
+// this request, in addition to the exact prefix, turn, window and SSE checks.
+function freshUser(prior: Steer, id: string) {
+  if (prior.since === undefined) return prior.outputs.length > 0 ||
+    (!!prior.afterResult && id.slice(4) > prior.afterResult);
+  const ms = Number.parseInt(id.slice(4,12) + id.slice(13,17),16);
+  return ms >= prior.since && ms <= Date.now();
+}
+
+// Native OpenAI requests can end at configuration_update or a delivered
+// compacted window. These are part of the immutable prefix, never user input.
+function userAnchor(item?: Item) {
+  return userText(item) || (!!item && item.type === "message" && item.role === "user" &&
+    valid(item.id) && userId.test(item.id) && item.call_id == null && Array.isArray(item.content) &&
+    item.content.length > 0 && item.content.every(p => p?.type === "input_text" || p?.type === "input_image"));
 }
 
 // A response can be interrupted while Codex is processing a tool result.
@@ -51,14 +69,21 @@ function prefixOf(input: Item[], window: number, results: Calls, prior?: Steer, 
   if (!input.length || input.length > 8192) return;
   const tail = input.at(-1)!;
   const direct = userText(tail);
+  const afterCheckpoint = tail.type === "compaction" || tail.type === "compaction_summary";
+  const configuration = tail.type === "configuration_update" && tail.call_id == null && userAnchor(input.at(-2));
+  // If the native input is still over budget, Codex compacts before
+  // appending the queued message. Only an already verified checkpoint,
+  // echoed outputs and exactly one bare trigger can authorize this hop.
+  const compactAgain = prior?.afterCheckpoint && prior.outputs.length > 0 &&
+    tail.type === "compaction_trigger" && Object.keys(tail).length === 1;
   let lastCall: string | undefined;
   let resultId: string | undefined;
-  if (!direct) {
+  if (!userAnchor(tail) && !configuration && !afterCheckpoint && !compactAgain) {
     const id = tail.call_id;
     if (!valid(id) || !results.has(id) || tail.type !== results.get(id) + "_output" ||
         tail.isError || (tail.status != null && tail.status !== "completed")) return;
     const at = input.findLastIndex(x => x.role === "user");
-    if (at < 0 || !userText(input[at]) || !input.slice(at + 1).some(x =>
+    if (at < 0 || !userAnchor(input[at]) || !input.slice(at + 1).some(x =>
         x.call_id === id && x.type === results.get(id) && (x.status == null || x.status === "completed"))) return;
     lastCall = id;
     const tag = tail.type === "function_call_output" ? "fco_" : "ctco_";
@@ -76,8 +101,8 @@ function prefixOf(input: Item[], window: number, results: Calls, prior?: Steer, 
         if (ids.has(item.id)) return;
         ids.add(item.id);
       }
-      if (direct && prior && n === prior.count && window === prior.window &&
-          (prior.outputs.length > 0 || (prior.afterResult && valid(tail.id) && tail.id.slice(4) > prior.afterResult)) &&
+      if (prior && n === prior.count && window === prior.window &&
+          (compactAgain || (direct && valid(tail.id) && freshUser(prior, tail.id))) &&
           n + prior.outputs.length + 1 === input.length && hash.copy().digest("hex") === prior.digest) {
         matched = prior.outputs.every((key, i) => outputKey(input[n+i]) === key);
       }
@@ -91,7 +116,7 @@ function prefixOf(input: Item[], window: number, results: Calls, prior?: Steer, 
       })).update("\n");
     }
   } catch { return; }
-  return { ids, lastCall, resultId, prefix: {window, count: input.length, digest: hash.digest("hex")}, matched: matched ? prior : undefined };
+  return { ids, lastCall, resultId, afterCheckpoint, prefix: {window, count: input.length, digest: hash.digest("hex")}, matched: matched ? prior : undefined };
 }
 
 function outputKey(item: Item) {
@@ -138,7 +163,7 @@ export function toolHistory(input: unknown, thread?: string | null, header?: str
     seen.add(id);
   }
   const compacting = triggers === 1 && input.at(-1)?.type === "compaction_trigger";
-  const steering = window !== undefined && !ambiguous && !triggers && !pending.size
+  const steering = window !== undefined && !ambiguous && (!triggers || (compacting && prior?.afterCheckpoint)) && !pending.size
     ? prefixOf(input, window, results, prior, imageKey) : undefined;
   return { seen, results, window, marker, ambiguous, compacting, triggers, steering };
 }
@@ -164,6 +189,7 @@ export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: 
   let opened = false;
   const outputs: string[] = [];
   let added: {id: string; type: string} | undefined;
+  let pendingCall: {id: string; field: string; index?: number} | undefined;
   function observe(e: any) {
     if (!e || typeof e.type !== "string" || e.error != null || e.response?.error != null ||
         (e.response?.status != null && e.response.status !== "in_progress") ||
@@ -176,8 +202,25 @@ export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: 
     }
     if (!started || (e?.response_id != null && e.response_id !== started) ||
         (e?.response?.id != null && e.response.id !== started)) { eligible = false; return; }
+    // Codex can cancel while the model is still writing a local call.
+    // This draft must never count as a completed tool, or appear in the
+    // next input. Only its own deltas are allowed until the client closes.
+    if (pendingCall) {
+      if (e.type !== pendingCall.field + ".delta" || e.item_id !== pendingCall.id ||
+          typeof e.delta !== "string" || e.output_index !== pendingCall.index) eligible = false;
+      return;
+    }
     if (e.type === "response.output_item.added" || e.type === "response.output_item.done") {
       const x = e.item;
+      if (e.type === "response.output_item.added" &&
+          (x?.type === "function_call" || x?.type === "custom_tool_call")) {
+        if (added || !opened || !valid(x.id) || !valid(x.call_id) || !valid(x.name) ||
+            history!.steering!.ids.has(x.id) || history!.seen.has(x.call_id) ||
+            (x.status != null && x.status !== "in_progress")) { eligible = false; return; }
+        const field = x.type === "function_call" ? "response.function_call_arguments" : "response.custom_tool_call_input";
+        pendingCall = {id: x.id, field, index: e.output_index};
+        return;
+      }
       if (!valid(x?.id) || history!.steering!.ids.has(x.id) || x.call_id != null ||
           (x.type !== "reasoning" && !(x.type === "message" && x.role === "assistant"))) {
         eligible = false; return;
@@ -319,9 +362,14 @@ export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: 
     },
     // Only the downstream close handler may take this proof, never an
     // upstream error, an encoded stream or an EOF without completion.
-    steer: (trustedTool = false): Steer | undefined => {
+    steer: (trustedTool = false, since?: number, trustedCheckpoint = false): Steer | undefined => {
       const state = history?.steering;
       if (!eligible || !state || !started || completed || conflict || items.size || overflow || line || data || name) return;
+      if (history?.compacting || (state.afterCheckpoint && !trustedCheckpoint)) return;
+      if (pendingCall || state.afterCheckpoint || (!outputs.length && !state.lastCall)) {
+        if (!opened || since === undefined || (state.lastCall && !trustedTool)) return;
+        return { ...state.prefix, outputs: outputs.slice(), since, afterCheckpoint: state.afterCheckpoint };
+      }
       if (outputs.length) return { ...state.prefix, outputs: outputs.slice() };
       // A steer can beat the first completed item. Only the actual client
       // closing a started stream after the previous verified tool can use
