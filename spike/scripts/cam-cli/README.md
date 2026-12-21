@@ -36,10 +36,16 @@ For an explicit stop, the interrupt cases wait for an interrupted turn, check th
 
 A new native user message may be followed by one command status and one time reminder. CAM checks the original input, previously completed output items, message IDs, timestamps, turn, window and provenance. A status message alone cannot authorize another attempt. A refused follow-up records a fixed reason in `steerDeclined`. This check never writes message text or command arguments to the diagnostic field.
 
-With replay protection enabled, an optional empty file named `codex-dedicated-http1` in the CAM data directory selects a fresh HTTP/1.1 connection per built-in Codex responses POST on engine start. Remove it and restart the engine to restore adaptive selection. The option avoids shared HTTP/2 streams and adds connection setup time. A broken connection after dispatch still has an uncertain outcome and cannot safely trigger automatic delivery on a second connection.
+With replay protection enabled, an optional empty file named `codex-dedicated-http1` in the CAM data directory selects a fresh HTTP/1.1 connection per built-in Codex responses POST on engine start. Remove it and restart the engine to restore adaptive selection. The option avoids shared HTTP/2 streams and adds connection setup time. A connection failure once the last part of the request has been handed to the socket can still have an uncertain outcome.
 
 ## Idle Responses streams
 
 Run `node spike/scripts/cam-cli/idle.mjs` for a direct timeout control and a guarded 95-second silence. The direct control checks that Codex actually retries with only a completed reasoning item after losing a draft. The guarded case checks one tool execution on the original response followed by a single tool result POST. Run `node spike/scripts/cam-cli/idle.mjs full` for a 310-second gap with a 300-second CLI idle deadline.
 
 On guarded native Codex streams CAM may send a local SSE ping at a complete event boundary while waiting. A comment alone does not reset the CLI 0.179.0 idle timer. CAM requires an identified live response, a stream with no content encoding or fixed length and an SSE or absent content type. It sends at most ten pings between upstream events. The first ping normally arrives after 30–60 seconds of silence. Pings do not execute a tool, enter the provider event parser, count as model output or authorize another request. Client cancellation still closes the upstream request. A dead connection or a longer stall can still have an unknown outcome.
+
+## Interrupted uploads
+
+Run `node spike/scripts/cam-cli/idle.mjs upload-reset upload-late upload-exhausted upload-accepted` to interrupt large synthetic tool results. The receiver checks that the same images arrive intact, that exactly one tool runs and that each complete request arrives at most once. The late reset comes after the setup budget has expired.
+
+For guarded HTTP/1.1 Responses POSTs with a known Content-Length, CAM feeds large bodies to the client request in 64 KiB writes. A transient disconnect allows one fresh upload only while part of the body is still held back, no response bytes have arrived and the client is still connected. If both uploads stop short, the outcome is undelivered. The trace records `incompleteUploads` and the number of bytes held back at the last such failure in `withheldBytes`. Once CAM hands off the final bytes, an unacknowledged request keeps the existing replay protection. The absence of a local write completion time alone cannot authorize another upload.

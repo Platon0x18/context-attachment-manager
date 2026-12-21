@@ -9,7 +9,20 @@ import {registerRoute,routeBaseUrl} from "../../../plugin/src/core/routes.ts";
 import {addr, tmp, data, env, listen, close, rows, summarize, run} from "./lab.mjs";
 import {createInterface} from "node:readline";
 import {zstdDecompressSync} from "node:zlib";
+import {png} from "../../src/testkit.ts";
+function syntheticResults(){
+  let seed=0x129acde1;
+  return Array.from({length:3},()=>{
+    const bytes=png(1232,1232,()=>{
+      seed^=seed<<13;seed^=seed>>>17;seed^=seed<<5;
+      return [seed&255,(seed>>>8)&255,(seed>>>16)&255];
+    });
+    return {type:"inputImage",imageUrl:"data:image/png;base64,"+bytes.toString("base64")};
+  });
+}
 async function trial(mode,port){
+  const upload=mode.startsWith("upload-"), cuts=[];
+  const results=upload?syntheticResults():[{type:"inputText",text:"LAB_RESULT"}];
   const home=fs.mkdtempSync(tmp+"/run-");
   fs.mkdirSync(home+"/codex");
   const rpcMap=new Map(),finished=Promise.withResolvers();
@@ -27,16 +40,35 @@ async function trial(mode,port){
   // Control: the CLI times out and submits the reasoning item alone.
   // Protected: progress resumes after the CLI's normal idle deadline.
   const full=mode==="full", idle=direct?1000:full?300000:80000;
-  const gap=direct?1800:full?310000:95000;
+  const gap=upload?0:direct?1800:full?310000:95000;
   const server=http.createServer(async(req,res)=>{
     try{
       if(req.method!=="POST"||req.url!=="/v1/responses")return res.writeHead(404).end();
+      if(upload && seen.length===1 && mode!=="upload-accepted" &&
+          cuts.length<(mode==="upload-exhausted"?2:1)){
+        const length=Number(req.headers["content-length"]);
+        assert(length>10*1024**2);
+        req.on("error",()=>{});
+        const [prefix]=await once(req,"data");
+        req.pause();
+        assert(!req.complete && prefix.length<length);
+        cuts.push({length,prefix:prefix.length});
+        // Both delays exceed the lab profile's connection setup budget.
+        await wait(mode==="upload-late"?48736:3200);
+        return req.socket.destroy();
+      }
       const raw=await buffer(req);
       assert(req.complete&&!req.headers.authorization&&!req.headers["x-api-key"]);
       const input=JSON.parse(req.headers["content-encoding"]==="zstd"?zstdDecompressSync(raw):raw).input;
       const meta=JSON.parse(req.headers["x-codex-turn-metadata"]);
       assert.equal(meta.thread_id,threadId);
       const n=seen.push(input);
+      if(upload && n===2){
+        const content=input.at(-1).output;
+        assert.equal(content.length,results.length);
+        assert(content.every((part,i)=>part.image_url===results[i].imageUrl));
+        if(mode==="upload-accepted")return res.destroy();
+      }
       const at=Date.now();
       res.on("close",()=>times.push([n,Date.now()-at]));
       if(n>1){
@@ -81,7 +113,7 @@ async function trial(mode,port){
         assert.equal(x.params.tool,"lab_check");
         assert(!calls.includes(x.params.callId));
         calls.push(x.params.callId);
-        send({id:x.id,result:{success:true,contentItems:[{type:"inputText",text:"LAB_RESULT"}]}});return;
+        send({id:x.id,result:{success:true,contentItems:results}});return;
       }
       if(x.id!=null && rpcMap.has(x.id)){
         const p=rpcMap.get(x.id);rpcMap.delete(x.id);
@@ -100,6 +132,21 @@ async function trial(mode,port){
     if(problem)throw problem;
     const posts=rows().filter(r=>r.threadId===threadId);
     const pings=posts[0]?.setupTrace?.idlePings??0;
+    if(upload){
+      const trace=posts[1]?.setupTrace;
+      const refused=mode==="upload-exhausted", lost=mode==="upload-accepted";
+      const pass=calls.length===1 && posts.length===2 && posts[0].status===200 &&
+        posts[0].setupTrace.attempts===1 && !events.includes(true) &&
+        trace?.attempts===(lost?1:2) && cuts.length===(lost?0:refused?2:1) &&
+        (trace?.incompleteUploads??0)===cuts.length &&
+        (lost || trace?.withheldBytes>0) && seen.length===(refused?1:2) &&
+        (refused||lost ? status==="failed" && !reply &&
+          posts[1].localError===(lost?"cam_outcome_unknown":"cam_not_delivered") :
+          status==="completed" && reply && posts[1].status===200 && !posts[1].error);
+      console.log(JSON.stringify({mode,status,reply,calls:calls.length,cuts,complete:seen.length,events,cam:summarize(posts),trace,pass}));
+      if(!pass)process.exitCode=1;
+      return;
+    }
     assert.equal(status,"completed");
     assert(reply);
     assert.equal(seen.length,2);
