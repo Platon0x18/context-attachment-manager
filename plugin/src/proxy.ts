@@ -795,7 +795,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
         activeBodies.add(key);
       }
       if (turnKey && compareKey) {
-        if (digest && body && body.length <= 1024 * 1024) {
+        if (digest && body) {
           const previous = previousBody.get(turnKey);
           if (previous) extra.sameWireBody = digest === previous;
           previousBody.set(turnKey, digest);
@@ -968,7 +968,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
       const large = error instanceof BodyTooLarge;
       const limitBytes = large ? error.limit ?? limit : limit;
       status = large ? 413 : 400;
-      extra = { rewrite: { blocked: true, skipped: large ? "body too large" : "body processing failed", limitBytes } };
+      extra = { ...extra, rewrite: { blocked: true, skipped: large ? "body too large" : "body processing failed", limitBytes } };
       const message = large ? say(currentLang(), "proxy.bodyTooLarge", { limit: limitBytes / 1024 ** 2 }) : say(currentLang(), "proxy.bodyProcessingFailed");
       const body = JSON.stringify({ error: { message, type: "invalid_request_error", code: large ? "cam_body_too_large" : "cam_body_processing_failed" } });
       res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
@@ -985,9 +985,10 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
       const managed = rewrite || claudeRewrite || coreRewrite;
       let original: Buffer, decoded: Buffer | null, parsed: ParsedBody | null;
       if (managed) {
+        let codex: ReturnType<typeof codexRequestReader> | undefined;
         let gemini: ReturnType<typeof antigravityRequestReader> | undefined;
         const incoming = await readManagedBody(req, encoding, limit, bytes => { requestBytes = bytes; },
-          rewrite ? () => codexRequestReader(sessionsDir, identity.threadId!, identity.forkedFrom)
+          rewrite ? () => (codex = codexRequestReader(sessionsDir, identity.threadId!, identity.forkedFrom))
             : antigravity ? () => (gemini = antigravityRequestReader()) : undefined);
         if (res.destroyed) return;
         if (incoming.streamed) {
@@ -1012,11 +1013,15 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
               };
             } else reader.payloads.clear();
           } else {
-            const offer = await prepareHandoff(incoming.parsed.json, limit - incoming.decodedBytes);
+            if (!codex) throw new Error("missing Codex stream reader");
+            const reader = codex;
+            const oversized = incoming.decodedBytes > limit;
+            const offer = oversized ? null : await prepareHandoff(incoming.parsed.json, limit - incoming.decodedBytes);
             const originalInput = incoming.parsed.json.input;
             ({ report } = rewriteCodexInput(incoming.parsed, identity.threadId!, sessionsDir, selectionDir, identity.turnId, identity.forkedFrom, undefined, resumeGroups, offer));
             if (report.skipped) throw new Error("unsafe rewrite");
-            raw = Buffer.from(JSON.stringify(incoming.parsed.json));
+            raw = reader.materialize(incoming.parsed.json, limit, oversized);
+            if (oversized) report.indexedImageBytes = reader.indexedBytes();
             if (offer && report.handoff) {
               validTransfer = offer.valid;
               deliveredTransfer = offer.delivered;
@@ -1025,7 +1030,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
                 const fallback = rewriteCodexInput(incoming.parsed, identity.threadId!, sessionsDir, selectionDir,
                   identity.turnId, identity.forkedFrom, undefined, resumeGroups);
                 if (fallback.report.skipped) throw Error("unsafe rewrite");
-                const ordinary = Buffer.from(JSON.stringify(incoming.parsed.json));
+                const ordinary = reader.materialize(incoming.parsed.json, limit, oversized);
                 return [{ kind: "plain", body: ordinary, raw: ordinary, report: fallback.report, edited: true }];
               };
             }

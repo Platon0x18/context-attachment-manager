@@ -18,9 +18,12 @@ const sha=b=>createHash("sha256").update(b.toString("base64")).digest("hex");
 async function trial(mode,port) {
   const before=mode.startsWith("baseline");
   const generate=mode.includes('generate');
-  const count=mode.includes("large")?25:6;
+  const heavy=mode==="window-indexed";
+  const count=heavy?9:mode.includes("large")?25:6;
   const keep=mode.includes("five")?5:3;
-  const bytes=Array.from({length:count},(_,i)=>png(32,32,()=>[i+26,13,139]));
+  let rng=0x2545f491;
+  const pixel=()=>{rng^=rng<<13;rng^=rng>>>17;rng^=rng<<5;return [rng&255,(rng>>>8)&255,(rng>>>16)&255]};
+  const bytes=Array.from({length:count},(_,i)=>heavy?png(2000,2000,pixel):png(32,32,()=>[i+26,13,139]));
   const ids=bytes.map((_,i)=>"IMG-"+String(i+1).padStart(3,"0"));
   const hashes=bytes.map(sha);
   const home=tmp+"/cwd", pending=new Map(),called=[],actual=[];
@@ -70,7 +73,7 @@ async function trial(mode,port) {
     const base=routeBaseUrl(port,route.id).replace("localhost",addr);
     const provider='model_providers.localcam={name="Loopback",base_url="'+base+'",wire_api="responses",supports_websockets=false}';
     child=spawn("codex",["app-server","--stdio","-c",'model_provider="localcam"',"-c",provider,"-c",'model="gpt-6.2-sol"',"-c",'analytics.enabled=false',"-c",'check_for_update_on_startup=false'],
-      {env,cwd:home,timeout:55000,stdio:["pipe","pipe","pipe"]});
+      {env,cwd:home,timeout:heavy?240000:55000,stdio:["pipe","pipe","pipe"]});
     const send=x=>child.stdin.write(JSON.stringify(x)+"\n");
     child.stderr.on("data",c=>{if(process.env.DETAIL)console.log(c.toString().slice(0,260))});
     const text=text=>({type:"inputText",text});
@@ -109,8 +112,9 @@ async function trial(mode,port) {
     for(phase=0;phase<2;phase++){
       gate=Promise.withResolvers();seen=false;
       turnId=(await rpc("turn/start",{threadId:tid,input:[{type:"text",text:"Lab only "+phase,text_elements:[]}]})).turn.id;
-      const status=await Promise.race([gate.promise,wait(32000,"timeout",{ref:false})]);
+      const status=await Promise.race([gate.promise,wait(heavy?160000:32000,"timeout",{ref:false})]);
       if(problem)throw problem;
+      if(heavy&&status!=="completed")console.log(status,rows().slice(-2).map(r=>[r.status,r.requestBytes,r.decodedBytes,r.rewrite?.skipped]));
       assert.equal(status,"completed");assert(seen);
       await wait(180);
     }
@@ -127,6 +131,11 @@ async function trial(mode,port) {
       }
       const expected=generate&&n?[0,...latest.slice(1).slice(-keep)]:latest.slice(-keep);
       if(!before)assert.deepEqual(imgs,expected,"step "+n+" received "+imgs);
+    }
+    if(heavy){
+      const r=posts.at(-1);
+      console.log(JSON.stringify({input:r.decodedBytes,indexed:r.rewrite.indexedImageBytes,selected:r.rewrite.decodedAfter,wire:r.setupTrace.sentBytes,received:actual.at(-1)}));
+      assert(r.decodedBytes>256*1024**2 && r.rewrite.indexedImageBytes>0 && r.rewrite.decodedAfter<50*1024**2);
     }
     if(generate)assert.equal(posts.at(-1).rewrite.visualWindow.details.filter(x=>x.reason==="olderGeneration").length,2);
     console.log(JSON.stringify({mode,first,posts:posts.length,toolCalls:called.length,reply:"VISUAL_OK",count,actual:actual.map(x=>x.length),last:actual.at(-1),window:posts.at(-1)?.rewrite?.visualWindow,pass:true}));

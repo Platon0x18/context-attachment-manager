@@ -16,3 +16,16 @@ The direct suite includes intentional failures. A pass requires the expected CLI
 The runtime guard is enabled by the profile's `codex-stop-replay` flag. On macOS it prevents idle system sleep for up to 30 minutes per active guarded request, without changing display or power settings. A lost upstream response can still have an unknown outcome. Automatic replays without evidence of progress stay blocked.
 
 The `steer-native-series` case queues 13 user messages during a single turn with three completed local tool calls. It covers an interrupted draft, a heartbeat before the first response event, a partial event, steering before headers and a batch of three messages. The direct control must receive the same sequence. A native continuation requires the previous input prefix, the same turn and window, and evidence of new user input. This check assumes a trusted local client.
+
+## Indexed image histories
+
+For large histories CAM streams the upload and looks up existing image bytes in the local index. With the default settings only base64 payloads matched to stored originals count towards up to 768 MiB of additional input. The decoded input stays bounded at 1 GiB. Unmatched bytes and the final serialized body each have a 256 MiB limit. The cumulative check also applies during an unfinished image, before a match is available. An explicit `CAM_MAX_BODY_MIB` disables the additional allowance. No automatic request splitting occurs.
+
+These optional tests create large synthetic images in a temporary profile. The HTTP cases check that pinned and new images arrive unchanged, or that an oversized pinned set stays local. The CLI case checks the three most recently recalled images at the receiver.
+
+```sh
+node spike/src/large-codex-request.ts --indexed --zstd
+node spike/src/large-codex-request.ts --indexed
+node spike/src/large-codex-request.ts --keep-all --zstd
+node spike/scripts/cam-cli/visual.mjs window-indexed
+```

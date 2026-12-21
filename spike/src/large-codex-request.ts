@@ -1,4 +1,4 @@
-// Manual #30 reproduction. Run node spike/src/large-codex-request.ts [--zstd].
+// Manual #30 reproduction. Run node spike/src/large-codex-request.ts [--zstd] [--indexed] [--keep-all].
 // Synthetic screenshots and loopback HTTP only. The peak RSS is for the engine process alone.
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
@@ -19,8 +19,10 @@ import { line, THREAD, turn } from "./testfixtures.ts";
 import { png } from "./testkit.ts";
 
 const compressed = process.argv.includes("--zstd");
-const requestBytes = 135_929_414;
-const count = 32;
+const keepAll = process.argv.includes("--keep-all");
+const big = keepAll || process.argv.includes("--indexed");
+let requestBytes = 135_929_414;
+const count = big ? 90 : 32;
 const digest = (url: string) => createHash("sha256").update(url).digest("hex");
 const id = (i: number) => `IMG-${String(i).padStart(3, "0")}`;
 
@@ -60,11 +62,13 @@ function history(root: string) {
   }
   add({ type: "message", role: "assistant", content: [{ type: "output_text", text: "Done" }] });
   const at = "2026-09-24T10:00:00Z";
-  writeSelection({ threadId: THREAD, auto: true, autoSince: at, unchecked: {}, pinned: { "function_call_output:shot-1#0": { id: "IMG-001", at } } }, join(root, "selection"));
+  writeSelection({ threadId: THREAD, auto: true, autoSince: at, unchecked: {}, pinned: Object.fromEntries(Array.from({length:keepAll ? count : 1}, (_, i) => [`function_call_output:shot-${i+1}#0`,{id:id(i+1),at}])) }, join(root, "selection"));
   const fresh = image(768, 500); // Not recorded yet.
   const prefix = '{"model":"synthetic","input":[';
   const tail = JSON.stringify({ type: "message", role: "user", content: [fresh] }) + "]}";
-  const padding = requestBytes - Buffer.byteLength(prefix + tail) - ranges.reduce((n, r) => n + r.end - r.start + 2, 0);
+  const size = Buffer.byteLength(prefix + tail) + ranges.reduce((n, r) => n + r.end - r.start + 2, 0);
+  if (big) requestBytes = size;
+  const padding = requestBytes - size;
   assert.ok(padding >= 0 && padding < 512 * 1024);
   async function* body() {
     yield prefix;
@@ -81,9 +85,10 @@ function history(root: string) {
 async function run(root: string) {
   const expected = history(root);
   const port = await engineTestPort("perf");
-  let decoded = 0, sent = 0;
+  let decoded = 0, sent = 0, arrived = 0;
   const chunks: Buffer[] = [];
   const upstream = http.createServer((req, res) => {
+    arrived++;
     const stream = req.headers["content-encoding"] === "zstd" ? req.pipe(createZstdDecompress()) : req;
     req.on("data", chunk => { sent += chunk.length; });
     stream.on("error", () => res.destroy());
@@ -132,8 +137,14 @@ async function run(root: string) {
     const peak = once(child, "message", { signal: AbortSignal.timeout(5000) });
     child.send("peak");
     const peakMiB = Math.round((await peak)[0] / 1024);
-    console.log(JSON.stringify({ encoding: compressed ? "zstd" : "identity", status: response.statusCode, requestBytes, wireBytes, upstreamBytes: sent, upstreamDecodedBytes: decoded, enginePeakMiB: peakMiB }));
+    console.log(JSON.stringify({ encoding: compressed ? "zstd" : "identity", status: response.statusCode, requestBytes, wireBytes, upstreamBytes: sent, upstreamDecodedBytes: decoded, enginePeakMiB: peakMiB, arrived }));
+    if (keepAll) {
+      assert.equal(response.statusCode, 413);
+      assert.equal(arrived,0);
+      return;
+    }
     assert.equal(response.statusCode, 200);
+    assert.equal(arrived, 1);
     assert.equal(compressor?.bytesWritten ?? wireBytes, requestBytes);
     assert.ok(decoded > 0 && decoded < 10 * 1024 * 1024, "earlier screenshots were not removed");
     const { input } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
