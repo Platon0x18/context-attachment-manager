@@ -36,4 +36,14 @@ const script = fileURLToPath(scriptUrl);
 // CAM_TEST_ENGINE_ARGS: more of the engine's own flags, e.g. --force-http.
 const more = (process.env.CAM_TEST_ENGINE_ARGS ?? "").split(" ").filter(Boolean);
 process.argv = [process.execPath, script, "--stay", "--port", process.env.CAM_TEST_PROXY_PORT!, ...more];
+// Accelerate the long SSE idle period only in the dedicated test child.
+if (more.includes("--fast-idle-test")) {
+  const interval = globalThis.setInterval;
+  globalThis.setInterval = new Proxy(interval, {
+    apply(target, self, args) {
+      if (args[1] === 30_000) args[1] = 15;
+      return Reflect.apply(target, self, args);
+    },
+  });
+}
 await import(scriptUrl.href);

@@ -260,6 +260,7 @@ export function nativeSteer(history: ReturnType<typeof toolHistory>, start: numb
 // cannot prove success. Bound individual events even for large streamed payloads.
 export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: (calls: Calls) => void, trace?: {proof?: string}, requireStart = false) {
   let completed = false;
+  let frames = 0, boundary = false;
   let eligible = !!history?.steering;
   let disallowNative = false;
   let opened = false;
@@ -367,6 +368,7 @@ export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: 
       if (!ignored) conflict = true;
       return;
     }
+    if (typeof e?.type === "string") frames++;
     // A native user suffix cannot substitute for a completed tool,
     // ambiguous hosted work, or a provider-declared failure.
     if (e?.error != null || e?.response?.error != null ||
@@ -423,8 +425,14 @@ export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: 
     if (history && !conflict && !unlinked && (calls.size || items.size)) onTool(calls.size ? calls : items);
   }
   return {
+    // A local keepalive must never split an SSE field, a UTF-8 character or
+    // a multi-line event, and must never become upstream progress evidence.
+    progress: () => frames,
+    canPing: () => boundary && !!started && !completed && !conflict && !overflow && !items.size &&
+      !streamed && !disallowNative && !line && !name && !data,
     push(chunk: Buffer) {
       for (let start = 0; start < chunk.length && !completed;) {
+        boundary = false;
         const end = chunk.indexOf(10, start);
         const stop = end < 0 ? chunk.length : end;
         // latin1 preserves ASCII syntax and IDs across arbitrary byte splits.
@@ -435,6 +443,7 @@ export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: 
         if (line.endsWith("\r")) line = line.slice(0,-1);
         if (!line) {
           dispatch();
+          boundary = !overflow;
           overflow = false;
           name = data = "";
         } else if (line.startsWith("event:")) name = line.slice(6).trim();

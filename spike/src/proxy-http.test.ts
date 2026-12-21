@@ -884,3 +884,59 @@ for (const kind of ["client","upstream","eof","sessions","sessions-upstream","se
   assert.equal(await send(body),400);
   assert.equal(accepted,!upstream&&!eof?2:1);
 });
+
+test("network panel separates a client close after a terminal SSE from a broken transfer",async t=>{
+  const {networkPanel}=await import("../../plugin/src/core/engine/network-panel.ts");
+  const dir=mkdtempSync(join(tmpdir(),"cam-net-"));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const log=networkPanel(dir);
+  for(const [i,proof] of ["terminal","no-call","compaction","steer-native","invalid-terminal"].entries()){
+    log.start(i,{attempts:1,stage:"headers",proof});
+    log.end(i,200,"client closed before the response ended");
+    if(i===2)assert(!log.html().includes("Нестабильная связь"));
+  }
+  assert.equal(log.html().split("Клиент закрыл поток после финала").length-1,3);
+  assert.equal(log.html().split("Прервано").length-1,2);
+  assert.ok(log.html().includes("Нестабильная связь"));
+});
+
+test("bounded pings keep the same POST alive without changing framed, encoded or fixed-length bodies",async t=>{
+  const open='data: {"type":"response.created","response":{"id":"resp","status":"in_progress","output":[]}}\n\n';
+  const final='data: {"type":"response.completed","response":{"id":"resp","status":"completed","output":[]}}\n\n';
+  const ping='event: ping\ndata: {"type":"ping"}\n\n';
+  const turn="01960000-0123-7002-a000-010203040506";
+  const user={type:"message",role:"user",id:"msg_01960000-0001-7111-b000-010203040506",content:[{type:"input_text",text:"start"}]};
+  const sequence=["quiet","fixed","partial","terminal","gzip","other","cancel"];
+  const closed=Promise.withResolvers<void>();
+  const {port}=await fixture(t,async(req,res)=>{
+    await buffer(req);
+    const kind=sequence.shift();
+    const data=kind==="gzip"?gzipSync(open+final):Buffer.from(open+final);
+    if(kind==="cancel")res.once("close",()=>closed.resolve());
+    if(kind!=="quiet")res.setHeader("content-type",kind==="other"?"text/plain":"text/event-stream");
+    if(kind==="fixed")res.setHeader("content-length",data.length);
+    if(kind==="gzip")res.setHeader("content-encoding","gzip");
+    const split=kind==="partial"?open.length+7:kind==="terminal"?data.length:kind==="gzip"?16:open.length;
+    res.write(data.subarray(0,split));
+    if(kind==="cancel")return;
+    await new Promise(r=>setTimeout(r,kind==="quiet"?600:130));
+    res.end(data.subarray(split));
+  },0,["--fast-idle-test"],0,true);
+  for(const [i,kind] of [...sequence].entries()){
+    const response=await guardedResponse(port,turn.slice(0,-1)+i,[user],"responses",1);
+    if(kind==="cancel"){
+      let received="";
+      for await(const part of response){
+        received+=part.toString();
+        if(received.includes(ping)){response.destroy();break;}
+      }
+      assert.ok(received.includes(ping));
+      await bounded(closed.promise,"idle upstream not cancelled");
+    }else{
+      const data=await buffer(response);
+      const actual=kind==="gzip"?gunzipSync(data).toString():data.toString();
+      assert.equal(actual,open+(kind==="quiet"?ping.repeat(10):"")+final,kind);
+    }
+  }
+  assert.deepEqual(sequence,[]);
+});

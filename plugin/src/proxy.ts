@@ -884,6 +884,39 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
         if (plain && streaming && status === 200 && events) steering = () =>
           events.native(started, events.steer(previousTool, started, previousCheckpoint));
         const wire = events && !plain ? inspectEncodedSSE(stream, coding, events, Number(headers["content-length"])) : stream;
+        // CLI 0.179 retries a stalled Responses stream after five minutes, even
+        // while a local call is still a draft. Comments do not reset its idle
+        // timer. Keep the *original* request open with bounded SSE ping events.
+        // No fabricated model events, replacement POSTs or continuation proofs.
+        if (events && plain && streaming && status === 200 && history?.steering?.turn &&
+            (declared || !mime) && headers["content-length"] === undefined) {
+          const interval = 30_000;
+          let progress = 0, sent = 0, last = performance.now();
+          const timer = setInterval(() => {
+            if (res.destroyed || res.writableEnded || wire.destroyed || wire.readableEnded) {
+              clearInterval(timer);
+              return;
+            }
+            if (progress !== events.progress()) {
+              progress = events.progress();
+              sent = 0;
+              last = performance.now();
+              return;
+            }
+            if (sent >= 10 || res.writableNeedDrain || !events.canPing()) return;
+            res.write('event: ping\ndata: {"type":"ping"}\n\n');
+            sent++;
+            if (setupTrace) {
+              setupTrace.idlePings = (setupTrace.idlePings ?? 0) + 1;
+              setupTrace.idleMs = Math.max(setupTrace.idleMs ?? 0, Math.round(performance.now()-last));
+            }
+          }, interval);
+          timer.unref();
+          const stopPings = () => clearInterval(timer);
+          res.once("close", stopPings);
+          wire.once("end", stopPings);
+          wire.once("error", stopPings);
+        }
         wire.on("data", (chunk: Buffer) => {
           if (plain) events?.push(chunk);
           responseBytes += chunk.length;
