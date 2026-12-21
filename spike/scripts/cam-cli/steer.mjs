@@ -26,7 +26,10 @@ async function trial(mode,port){
   const text=s=>[{type:"text",text:s,text_elements:[]}];
   const seen=[],calls=[];
   const dynamicTools=[{type:"function",name:"lab_check",description:"Return a local test result",inputSchema:{type:"object",properties:{},additionalProperties:false},deferLoading:false}];
+  const late=mode.includes("late");
   const interrupt=mode.includes("interrupt");
+  let relay,lateOutput;
+  const sawLate=Promise.withResolvers(), closed=Promise.withResolvers();
   const stopped=Promise.withResolvers();
   let originalTurn;
   const clock=mode.includes("clock");
@@ -162,6 +165,11 @@ async function trial(mode,port){
           assert.equal(input.at(-1).role,"developer");
           assert.deepEqual(input.at(-1).internal_chat_message_metadata_passthrough.content_item_kinds,["current_time.reminder"]);
         }
+        if(late){
+          const extra=input.slice(seen[pre].length);
+          assert.deepEqual(extra.map(x=>x.type),mode.includes("kept")?["reasoning","message"]:["message"]);
+          if(mode.includes("kept"))assert.equal(extra[0].id,"rs_kept");
+        }
         const message=input.at(-1-Number(clock)-Number(sessions));
         assert.equal(message.role,"user");
         assert.equal(message.content[0].text,"NEW_STEER_222");
@@ -174,6 +182,23 @@ async function trial(mode,port){
       const r={id:"resp_lab_"+n,object:"response",status:"completed",output:[item]};
       res.writeHead(200,{"connection":"close"});
       emit("response.created",{response:{...r,status:"in_progress",output:[]}});
+      if(n===1 && late){
+        // The user queues a correction while the connection is still live.
+        // The provider races that cancellation with a non-actionable item.
+        const marker={type:"reasoning",id:"rs_late",summary:[],encrypted_content:"synthetic-late"};
+        const kept=mode.includes("kept");
+        if(kept)emit("response.output_item.done",{output_index:0,item:{...marker,id:"rs_kept"}});
+        res.once("close",()=>closed.resolve());
+        lateOutput=()=>{
+          if(!kept)emit("response.output_item.done",{output_index:0,item:marker});
+          if(mode.includes("comment"))emit("response.output_item.done",{output_index:1,item});
+          res.write("data: {");
+        };
+        await wait(160);
+        await rpc("turn/steer",{threadId,expectedTurnId:turnId,input:text("NEW_STEER_222")});
+        steered=true;
+        return;
+      }
       if(n===1&&mode.includes("reason")){
         const reasoning={type:"reasoning",id:"rs_lab",summary:[],encrypted_content:"synthetic-reasoning-marker"};
         emit("response.output_item.added",{output_index:0,item:{...reasoning,encrypted_content:null}});
@@ -236,7 +261,43 @@ async function trial(mode,port){
   try{
     const p=await listen(server);
     const route=registerRoute({platform:"codex",baseUrl:"http://"+addr+":"+p+"/v1"},data);
-    const base=mode.startsWith("control")?"http://"+addr+":"+p+"/v1":routeBaseUrl(port,route.id).replace("localhost",addr);
+    let base=mode.startsWith("control")?"http://"+addr+":"+p+"/v1":routeBaseUrl(port,route.id).replace("localhost",addr);
+    if(late){
+      // Keep the first CAM response open until the real client has built
+      // the next POST. Relay only the original, unmodified request bytes.
+      const target=new URL(base+"/responses");
+      let count=0, original;
+      relay=http.createServer(async(req,res)=>{
+        try{
+          assert.equal(req.url,"/v1/responses");
+          const bytes=await buffer(req), n=++count-pre;
+          if(n===2){
+            assert(original && lateOutput);
+            await wait(30);
+            lateOutput();
+            await sawLate.promise;
+            original.destroy();
+            await closed.promise;
+          }
+          const send=http.request(target,{method:"POST",headers:{...req.headers,host:target.host,connection:"close"}},response=>{
+            res.writeHead(response.statusCode,response.headers);
+            response.on("error",()=>res.destroy());
+            if(n!==1)return response.pipe(res);
+            original=response;
+            let tail="";
+            response.on("data",chunk=>{
+              if(!res.destroyed)res.write(chunk);
+              tail=(tail+chunk.toString()).slice(-100);
+              if(tail.endsWith("data: {"))sawLate.resolve();
+            });
+            response.on("end",()=>res.end());
+          });
+          send.on("error",()=>res.destroy());
+          send.end(bytes);
+        }catch(e){problem=e;res.destroy();finished.resolve("relay-error")}
+      });
+      base="http://"+addr+":"+await listen(relay)+"/v1";
+    }
     const provider='model_providers.localcam={name="'+(native?"OpenAI":"Loopback")+'",base_url="'+base+'",wire_api="responses",supports_websockets=false}';
     client=spawn("codex",["app-server","--stdio",...(clock?["-c","features.current_time_reminder=true"]:[]),"-c","model_auto_compact_token_limit="+(twice?10000:100000),"-c",'model_provider="localcam"',"-c",provider,"-c",'model="gpt-6.2-sol"',"-c",'analytics.enabled=false',"-c",'check_for_update_on_startup=false'],
      {env:{...env,HOME:home,CODEX_HOME:home+"/codex"},cwd:home,timeout:clock?47000:22000,stdio:["pipe","pipe","pipe"]});
@@ -268,20 +329,23 @@ async function trial(mode,port){
     await wait(130);
     if(problem)throw problem;
     const posts=rows().filter(r=>r.threadId===threadId);
+    const ordered=!late || (posts[pre+1]?.steerProof==="user-before-output" &&
+      posts[pre]?.setupTrace.proof==="steer-native" && posts[pre+1].inputItems===posts[pre].inputItems+1+Number(mode.includes("kept")));
     const pass=series?status==="completed" && seenAnswer && seen.length===schedule.length && calls.length===3 &&
       !queued.length && idsSeen.size===13 && (control ? !posts.length : posts.length===seen.length &&
       posts.filter(p=>p.continuation==="steer").length===11 && posts.every(p=>p.status===200 && p.setupTrace.attempts===1)):
-      calls.length===(sessions?0:pre)+Number(withTool) && steered && compactions===expectedWindows &&
+      ordered && calls.length===(sessions?0:pre)+Number(withTool) && steered && compactions===expectedWindows &&
       seen.length===pre+(withTool?3:2) && status==="completed" && seenAnswer && (control ? !posts.length :
         posts.length===seen.length+compactions && (interrupt ? !posts[pre+1].continuation : posts[pre+1+Number(compact)].continuation==="steer") &&
         (!(clock || sessions) || (posts[pre].setupTrace.proof==="steer-native" &&
           posts[pre+1].steerProof===(sessions?"user-sessions":"user-clock"))) &&
         posts.filter(p=>p.setupTrace.proof==="compaction").length===compactions &&
         posts.every(p=>p.status===200 && p.setupTrace.attempts===1));
-    console.log(JSON.stringify({mode,pass,userMessages:idsSeen.size,toolCalls:calls.length,steered,status,seenAnswer,accepted:seen.length+compactions,compactions,cam:summarize(posts)}));
+    console.log(JSON.stringify({mode,pass,userMessages:idsSeen.size,toolCalls:calls.length,steered,status,seenAnswer,accepted:seen.length+compactions,compactions,...(late?{proof:posts[pre+1]?.steerProof,declined:posts[pre+1]?.steerDeclined,counts:posts.map(p=>p.inputItems)}:{}),cam:summarize(posts)}));
     if(!pass)process.exitCode=1;
   }finally{
     if(client&&client.exitCode===null){const end=once(client,"exit");client.kill();await end}
+    await close(relay);
     await close(server);
   }
 }
@@ -322,6 +386,10 @@ await run(trial, [
   "steer-native-after-interrupt-partial",
   "control-native-after-interrupt-bare-reason-custom",
   "steer-native-after-interrupt-bare-reason-custom",
+  "steer-native-after-late",
+  "steer-native-after-late-comment",
+  "steer-native-after-late-kept-comment",
+  "steer-native-late",
   "control-native-series",
   "steer-native-series",
 ]);
