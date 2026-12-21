@@ -4,8 +4,10 @@
 // Output: <data dir>/state/children/<task id>.json, e.g.
 // { "<thread id>": { "kind": "side", "from": "<the thread it came from>", "at": "<its first request>" } }.
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, existsSync, fstatSync, openSync, readSync, realpathSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, sep } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { sqliteHome } from "./codexconfig.ts";
 import { childrenDirOf } from "../../core/paths.ts";
 import { mainTaskOf } from "./selection.ts";
 import { sideChatOrigin, spawnParent } from "./thread-index.ts";
@@ -46,4 +48,46 @@ export function childOf(identity: { threadId: string | null; forkedFrom: string 
   if (origin) return { task: mainTaskOf(sessionsDir, origin) ?? origin, id, child: { kind: "side", from: origin, at } };
   const parent = spawnParent(sessionsDir, id);
   return parent ? { task: mainTaskOf(sessionsDir, id) ?? parent, id, child: { kind: "subagent", from: parent, at } } : null;
+}
+
+// Only used for an interrupted native turn when the sender's spawn is
+// outside the visible prefix. Never scan the full history or guess a path.
+// A busy DB, a buffered or rotated record, or an ambiguous match proves nothing.
+export function recordedDeliveries(sessions: string, thread: string, items: Record<string, unknown>[]): boolean {
+  if (!THREAD_ID.test(thread) || !items.length || items.length > 32) return false;
+  try {
+    const sqlite = process.getBuiltinModule("node:sqlite");
+    if (!sqlite) return false;
+    const home = dirname(sessions), config = join(home, "config.toml");
+    const dbDir = sqliteHome(home, existsSync(config) ? readFileSync(config, "utf8") : "");
+    const db = new sqlite.DatabaseSync(join(dbDir, "state_5.sqlite"), { readOnly: true, timeout: 0 });
+    let file: string;
+    try {
+      const path = db.prepare("SELECT rollout_path FROM threads WHERE id = ?").get(thread)?.rollout_path;
+      if (typeof path !== "string") return false;
+      file = realpathSync(path);
+      if (!file.startsWith(realpathSync(sessions) + sep) || !/^rollout-.*\.jsonl$/.test(basename(file))) return false;
+    } finally { db.close(); }
+    const fd = openSync(file, "r");
+    let tail: Buffer, start: number;
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) return false;
+      start = Math.max(0, stat.size - 512 * 1024);
+      tail = Buffer.alloc(stat.size - start);
+      if (readSync(fd, tail, 0, tail.length, start) !== tail.length) return false;
+    } finally { closeSync(fd); }
+    const lines = tail.toString("utf8").split("\n");
+    lines.pop(); // ignore a partial write
+    if (start) lines.shift();
+    const ids = new Set(items.map(item => item.id));
+    let matched = 0;
+    for (const line of lines) {
+      if (!line.includes('"agent_message"')) continue;
+      const row = JSON.parse(line);
+      if (row.type !== "response_item" || row.payload?.type !== "agent_message" || !ids.has(row.payload.id)) continue;
+      if (!isDeepStrictEqual(row.payload, items[matched++])) return false;
+    }
+    return matched === items.length;
+  } catch { return false; }
 }

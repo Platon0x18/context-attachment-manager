@@ -28,7 +28,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Duplex } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
-import { childOf, recordChild } from "./adapters/codex/children.ts";
+import { childOf, recordChild, recordedDeliveries } from "./adapters/codex/children.ts";
 import { claudeHome, loadClaudeIndex } from "./adapters/claude/claude-index.ts";
 import { ClaudeFetchBindings } from "./adapters/claude/fetch-binding.ts";
 import { CLAUDE_HOST, claudeConversationRequest, claudeIdentity, prepareClaudeImageSizes, claudeNeedsRewrite, LATE_STEP_MS, LATE_WAIT_MS, rewriteClaudeBody, thinkingRejected, type ClaudeAttempt } from "./adapters/claude/engine.ts";
@@ -108,6 +108,20 @@ export function routeOf(url: string, headers: IncomingHttpHeaders, root = dataDi
   return { host: UPSTREAM_HOST, url };
 }
 
+// A profile can explicitly request a three-generation window. Strip the
+// local selector before routing, replay keying and forwarding. Restrict the
+// alias to Codex model paths on the original listener, or an existing
+// registered Codex route on its own listener. Never alias management URLs.
+function profileRoute(url: string, headers: IncomingHttpHeaders): (ForwardRoute & { generation?: boolean }) | null {
+  const prefix = "/__cam/generate";
+  const registered = /^(\/__cam\/routes\/[a-f0-9]{32})\/__cam\/generate\//.exec(url)?.[1];
+  if (!registered && !url.startsWith(prefix + CODEX_BASE)) return routeOf(url, headers);
+  const original = (registered ?? "") + url.slice((registered?.length ?? 0) + prefix.length);
+  const route = routeOf(original, headers);
+  if (!route || (registered && route.platform !== "codex")) return null;
+  return { ...route, clientPath: route.clientPath ?? original.split("?")[0], generation: true };
+}
+
 // v0.11: a platform other than Codex and Claude Code keeps every header but the engine's own (x-cam-).
 export function forwardHeaders(headers: IncomingHttpHeaders, upstream = UPSTREAM_HOST, platform?: Platform): Record<string, string | string[]> {
   const out: Record<string, string | string[]> = {};
@@ -127,7 +141,7 @@ function onlyText(json: Json) {
     parts.every(p => (p?.type === "input_text" || p?.type === "output_text") && typeof p.text === "string" && !("image_url" in p)));
   return json.input.every((item: Json) => {
     switch (item?.type) {
-      case "message": return text(item.content);
+      case "agent_message": case "message": return text(item.content);
       case "function_call_output": case "custom_tool_call_output": return text(item.output);
       case "reasoning": case "configuration_update": case "function_call": case "custom_tool_call":
       case "additional_tools": return item.image_url == null && item.result == null;
@@ -524,7 +538,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     if (retiredAt !== null) res.shouldKeepAlive = false;
     const id = ++sequence;
     const started = Date.now();
-    const route = routeOf(req.url ?? "/", req.headers);
+    const route = profileRoute(req.url ?? "/", req.headers);
     if (!route) {
       req.resume(); res.writeHead(421, { "content-type": "text/plain; charset=utf-8" }); res.end(say(currentLang(), "proxy.unknownRoute"));
       log({ at: new Date(started).toISOString(), id, transport: "http", status: 421, reason: "unrecognized or conflicting provider route" });
@@ -534,6 +548,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     if (req.method === "POST" && (formatOf(path) !== null || /\/(responses\/compact|images\/(generations|edits))$/.test(path))) lastClient = Date.now();
     const upstream = route.host;
     const platform = route.platform ?? (upstream === CLAUDE_HOST ? "claude" : "codex");
+    const generation = route.generation === true;
     const identity = requestIdentity(req.headers);
     // Small image prompts can have very large replies. Isolate both directions.
     const imageRequest = limitBytesH1 > 0 && /\/images\/(generations|edits)$/.test(path);
@@ -614,6 +629,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     const setupTrace: SetupTrace | undefined = guarded ? { attempts: 0, stage: "connect", budget: network.budget, choice: imageRequest ? "image" : isolatedPost ? "dedicated" : undefined, limit: limitBytesH1 } : undefined;
     if (setupTrace) network.start(id, setupTrace);
     let extra: Json = setupTrace ? { setupTrace } : {};
+    if (generation) extra.generationProfile = true;
     const dumpName = (suffix: string) => join(dumpDir!, `${new Date(started).toISOString().replaceAll(":", "-")}-${id}${suffix}`);
     let decodedBytes: number | null = null;
     let details: Json = {};
@@ -623,7 +639,8 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     // Keep only the counters and image references needed when the response ends.
     const measure = (bytes: number | null, json: Json | null) => {
       if (turnKey && !imageRequest) {
-        history = toolHistory(json?.input, identity.threadId, identity.windowId, activeFence()?.steer, part => knownImageDigest(part), identity.turnId);
+        history = toolHistory(json?.input, identity.threadId, identity.windowId, activeFence()?.steer, part => knownImageDigest(part), identity.turnId,
+          items => recordedDeliveries(sessionsDir, identity.threadId!, items));
         streaming = json?.stream === true;
       }
       decodedBytes = bytes;
@@ -1083,7 +1100,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
             const oversized = incoming.decodedBytes > limit;
             const offer = oversized ? null : await prepareHandoff(incoming.parsed.json, limit - incoming.decodedBytes);
             const originalInput = incoming.parsed.json.input;
-            ({ report } = rewriteCodexInput(incoming.parsed, identity.threadId!, sessionsDir, selectionDir, identity.turnId, identity.forkedFrom, undefined, resumeGroups, offer));
+            ({ report } = rewriteCodexInput(incoming.parsed, identity.threadId!, sessionsDir, selectionDir, identity.turnId, identity.forkedFrom, undefined, resumeGroups, offer, generation));
             if (report.skipped) throw new Error("unsafe rewrite");
             raw = reader.materialize(incoming.parsed.json, limit, oversized);
             if (oversized) report.indexedImageBytes = reader.indexedBytes();
@@ -1093,7 +1110,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
               withoutTransfer = () => {
                 incoming.parsed.json.input = originalInput;
                 const fallback = rewriteCodexInput(incoming.parsed, identity.threadId!, sessionsDir, selectionDir,
-                  identity.turnId, identity.forkedFrom, undefined, resumeGroups);
+                  identity.turnId, identity.forkedFrom, undefined, resumeGroups, null, generation);
                 if (fallback.report.skipped) throw Error("unsafe rewrite");
                 const ordinary = reader.materialize(incoming.parsed.json, limit, oversized);
                 return [{ kind: "plain", body: ordinary, raw: ordinary, report: fallback.report, edited: true }];
@@ -1151,7 +1168,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
           if (claudeRewrite) {
             return rewriteClaudeBody(original, encoding, claudeSession!, undefined, undefined, undefined, thinking, sentPrefixes.get(claudeSession!) ?? [], currentLang(), missedImages.get(claudeSession!), given, true, offer);
           }
-          return rewriteBody(original, encoding, identity.threadId!, sessionsDir, selectionDir, identity.turnId, identity.forkedFrom, given, { deferEncode: true, resumeGroups, handoff: offer });
+          return rewriteBody(original, encoding, identity.threadId!, sessionsDir, selectionDir, identity.turnId, identity.forkedFrom, given, { deferEncode: true, resumeGroups, handoff: offer, generation });
         } catch (error) {
           return { body: original, report: { skipped: `rewrite failed: ${String(error)}` } };
         }
@@ -1184,7 +1201,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
   const onUpgrade = (req: http.IncomingMessage, client: Duplex, head: Buffer) => {
     const id = ++sequence;
     const started = Date.now();
-    const route = routeOf(req.url ?? "/", req.headers);
+    const route = profileRoute(req.url ?? "/", req.headers);
     const path = route?.clientPath ?? (req.url ?? "/").split("?")[0];
     const identity = requestIdentity(req.headers);
     // Node takes its own 'error' listener off an upgraded socket. Without one, a client resetting the connection (Codex
@@ -1204,7 +1221,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     const thread = identity.threadId;
     const required = /\/responses$/.test(path) && needsRewrite(thread, selectionDir, sessionsDir, identity.forkedFrom);
     let attempt: WsAttempt | undefined;
-    const guardedUpgrade = stopReplay && (route.platform ? route.platform === "codex" : route.host !== CLAUDE_HOST);
+    const guardedUpgrade = route.generation || (stopReplay && (route.platform ? route.platform === "codex" : route.host !== CLAUDE_HOST));
     if (required && !guardedUpgrade && !forceHttp && thread && route.host === UPSTREAM_HOST && !route.platform &&
         req.method === "GET" && req.headers["sec-websocket-version"] === "13" && req.headers.upgrade?.toLowerCase() === "websocket" &&
         path === CODEX_BASE + "responses" && !identity.parentThreadId && !identity.forkedFrom && !identity.subagentKind &&
@@ -1221,7 +1238,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     const managed = !!attempt;
     if (/\/responses$/.test(path) && (guardedUpgrade || forceHttp || (required && !managed))) {
       client.end("HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
-      log({ at: new Date(started).toISOString(), id, transport: "websocket", path, declined: 426, reason: guardedUpgrade ? "codex-stop-replay" : forceHttp ? "--force-http" : "thread needs its requests rewritten", ...identity });
+      log({ at: new Date(started).toISOString(), id, transport: "websocket", path, declined: 426, reason: route.generation ? "generation-profile" : guardedUpgrade ? "codex-stop-replay" : forceHttp ? "--force-http" : "thread needs its requests rewritten", ...identity });
       return;
     }
     let up = managed ? 0 : head.length;

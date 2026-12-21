@@ -61,3 +61,24 @@ CAM can record `user-before-output` when a verified native user message was crea
 A guarded Codex chat can use the shared endpoint before it has any attachments. For ordinary buffered text in the initial native window, CAM records `textPass: true` and forwards the original request bytes. This path skips selection, image indexing, feature instructions and re-encoding. Transport checks for interrupted requests, duplicate delivery and live streams still run. The routing setting applies to the whole profile.
 
 CAM checks every POST independently. Image uploads, images returned by tools, hosted image results, compaction, forks, transfers and unrecognized items use the regular path. A large streaming request may require the index even when its opening items are text. A compacted window can contain pinned images absent from the visible input. The HTTP test verifies unchanged plain and Zstandard bodies, the first tool image, and recovery of a pinned original after compaction.
+
+## Collaboration and profile isolation
+
+Run `node spike/scripts/cam-cli/steer.mjs steer-native-after-agents-bare-reason-custom steer-native-after-agents-mailbox-partial steer-native-after-agents-late-kept-comment`.
+The real client calls a local test tool and steers a live stream. Only these fixtures use a relay to substitute synthetic collaboration items in the recorded wire format. No agent is launched. Each accepted POST must reach the responder exactly once. The unit and HTTP suites cover altered prefixes, wrong senders, expired messages, ambiguous or missing delivery records, and concurrent duplicate submissions.
+
+Run `node spike/scripts/cam-cli/profile.mjs` to check direct and profiled requests in separate Codex CLI processes with disposable data. The test runs against loopback endpoints and uses dummy credentials. `node spike/scripts/cam-cli/visual.mjs generate-profile` checks the last three verified generations plus the reference without a thread selection file.
+
+The optional POSIX launcher `./cam-gen` checks engine readiness and runs `codex -p cam`. For Codex CLI 0.179 use a separate `cam.config.toml` in the Codex home with the following contents for the standard port.
+
+```toml
+openai_base_url = "http://localhost:17891/__cam/generate/backend-api/codex"
+
+[features]
+respect_system_proxy = true
+
+[plugins."codex-attachment-manager@codex-attachment-manager"]
+enabled = true
+```
+
+This profile sends the complete request through the local engine. It does not change the base configuration. Direct operation outside that profile requires a direct endpoint in the base configuration. The local route selects a default window of three when automatic selection and the usual verification checks allow it. Explicit thread settings take precedence. Ordinary routes retain their existing behavior. Starting this profile does not select a provider for Desktop chats.

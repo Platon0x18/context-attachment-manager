@@ -487,3 +487,63 @@ test("native steering only omits a trailing sequence that finished after the use
     assert.equal(blocked.native(base-10),undefined);
   }
 });
+
+test("native collaboration deliveries bind the route, immutable prefix, window, turn and injection time",()=>{
+  const turn="01960000-0123-7002-a000-010203040506", now=Date.now()-1000;
+  const spawn=(name:string,parent="/root")=>[
+    {type:"function_call",call_id:name,namespace:"collaboration",name:"spawn_agent",status:"completed"},
+    {type:"function_call_output",call_id:name,output:JSON.stringify({task_name:parent+"/"+name})}];
+  const base=[firstUser,...spawn("a"),...spawn("b"),...spawn("c")];
+  const agent=(id:number,author="/root/a",recipient="/root")=>({
+    type:"agent_message",author,recipient,id:"a"+clientUser(now-10000-id).id,
+    content:[{type:"input_text",text:"test delivery"}],
+    internal_chat_message_metadata_passthrough:{turn_id:turn,create_time:(now+id)/1000,
+      content_item_metadata:[{provenance:{type:"tool",namespace:"collaboration"}}]}});
+  const user={...clientUser(now+9),internal_chat_message_metadata_passthrough:{
+    turn_id:turn,create_time:(now+9)/1000,content_item_metadata:[{provenance:{type:"user"}}]}};
+  const check=(initial:unknown[])=>{
+    const events=responseEvents(toolHistory(initial,"lab","lab:1",undefined,undefined,turn),()=>assert.fail());
+    events.push(Buffer.from(opened+compactDone(reason)));
+    const steer=events.native(now);
+    assert(steer);
+    return (mail:unknown[],prefix=initial,w=1,t=turn,recorded?:(items:unknown[])=>boolean)=>{
+      const state=toolHistory([...prefix,reason,...mail],"lab","lab:"+w,steer,undefined,t,recorded);
+      return provesProgress({until:1,steer},state) && state?.steering?.nativeMatch==="agent-message";
+    };
+  };
+  const accepts=check(base);
+  const a=agent(1), b=agent(2,"/root/b"), c=agent(3,"/root/c");
+  const meta=a.internal_chat_message_metadata_passthrough;
+  for (const first of [a,b,c]) for (const second of [a,b,c]) if (first!==second) {
+    const third=[a,b,c].find(x=>x!==first && x!==second)!;
+    const messages=[first,second,third];
+    for(let i=0;i<=3;i++) assert(accepts([...messages.slice(0,i),user,...messages.slice(i)]));
+    assert(accepts(messages));
+  }
+  assert(accepts([a,agent(4)]));
+  assert(accepts([{...a,content:[{type:"input_text",text:"worker failed"}]}]));
+  assert(!accepts([a,a]));
+  assert(!accepts([a,b,{...c,id:b.id}]));
+  assert(!accepts([a],base,2));
+  assert(!accepts([a],base,1,"01960000-0123-7002-a000-010203040507"));
+  assert(!accepts([a],[...base.slice(0,-1),{...base.at(-1),output:"changed"}]));
+  for (const bad of [agent(1,"/root/x"),agent(1,"/root/a","/root/b"),agent(1,"/root/../a"),
+    agent(1,"/root/a","/root/a"),{...a,id:user.id},{...a,role:"user"},{...a,call_id:"c"},
+    {...a,status:"completed"},{...a,output:"result"},{...a,tool_calls:[]},{...a,content:[]},
+    {...a,content:[{type:"input_image"}]},...[{turn_id:"other"},{create_time:(now-1)/1000},
+      {create_time:(now+100000)/1000},{content_item_metadata:[{provenance:{type:"user"}}]},
+      {content_item_metadata:[{provenance:{type:"tool",namespace:"other"}}]}]
+      .map(change=>({...a,internal_chat_message_metadata_passthrough:{...meta,...change}}))]){
+    assert(!accepts([bad]));
+    assert(!accepts([b,bad]));
+  }
+  assert(!check([firstUser,call,result])([a]));
+  assert(!check([firstUser,...spawn("a").map(x=>({...x,namespace:"unknown"}))])([a]));
+  assert(!check([firstUser,...spawn("a").map(x=>({...x,isError:true})),call,result])([a]));
+  assert(check([firstUser,...spawn("sub","/root/b")])([agent(4,"/root/b/sub","/root/b")]));
+  const compact=check([{type:"compaction",id:"cmp",encrypted_content:"checkpoint"}]);
+  assert(!compact([a]));
+  assert(compact([a,b],undefined,1,turn,items=>items[0]===a&&items[1]===b));
+  assert(!compact([a,b],undefined,1,turn,items=>items.length===1));
+  assert(!check([...base,a])([a]));
+});

@@ -32,6 +32,7 @@ async function trial(mode,port){
   const sawLate=Promise.withResolvers(), closed=Promise.withResolvers();
   const stopped=Promise.withResolvers();
   let originalTurn;
+  const agents=mode.includes("agents"), batch=mode.includes("mailbox");
   const clock=mode.includes("clock");
   const sessions=mode.includes("sessions");
   const mixed=mode.includes("mixed");
@@ -144,7 +145,8 @@ async function trial(mode,port){
         if(clock)assert.deepEqual(input.at(-1).internal_chat_message_metadata_passthrough.content_item_kinds,["current_time.reminder"]);
         const result=input.at(clock?-2:-1);
         assert.equal(result.type,"function_call_output");
-        assert(JSON.stringify(result.output).includes("LAB_RESULT"));
+        if(agents)assert.equal(JSON.parse(result.output).task_name,"/root/worker");
+        else assert(JSON.stringify(result.output).includes("LAB_RESULT"));
       }
       if(n===2 && interrupt){
         assert.equal(input.filter(x=>x.role==="user"&&x.content[0].text==="AFTER_STOP").length,1);
@@ -167,11 +169,17 @@ async function trial(mode,port){
         }
         if(late){
           const extra=input.slice(seen[pre].length);
-          assert.deepEqual(extra.map(x=>x.type),mode.includes("kept")?["reasoning","message"]:["message"]);
+          const kind=agents?"agent_message":"message";
+          assert.deepEqual(extra.map(x=>x.type),mode.includes("kept")?["reasoning",kind]:[kind]);
           if(mode.includes("kept"))assert.equal(extra[0].id,"rs_kept");
         }
         const message=input.at(-1-Number(clock)-Number(sessions));
-        assert.equal(message.role,"user");
+        if(agents){
+          const mail=input.filter(x=>x.type==="agent_message");
+          assert.equal(mail.length,batch?3:1);
+          assert.equal(mail[0].author,"/root/worker");
+          if(batch)assert.equal(input.at(-2).role,"user");
+        }else assert.equal(message.role,"user");
         assert.equal(message.content[0].text,"NEW_STEER_222");
       }
       if(n===3)assert(input.some(x=>x.type==="function_call_output"&&x.call_id==="call_in_lab2"));
@@ -262,16 +270,41 @@ async function trial(mode,port){
     const p=await listen(server);
     const route=registerRoute({platform:"codex",baseUrl:"http://"+addr+":"+p+"/v1"},data);
     let base=mode.startsWith("control")?"http://"+addr+":"+p+"/v1":routeBaseUrl(port,route.id).replace("localhost",addr);
-    if(late){
+    if(late || agents){
       // Keep the first CAM response open until the real client has built
-      // the next POST. Relay only the original, unmodified request bytes.
+      // the next POST. Only the agents fixtures adapt the client wire format.
       const target=new URL(base+"/responses");
       let count=0, original;
       relay=http.createServer(async(req,res)=>{
         try{
           assert.equal(req.url,"/v1/responses");
-          const bytes=await buffer(req), n=++count-pre;
-          if(n===2){
+          let bytes=await buffer(req);
+          const n=++count-pre;
+          const headers={...req.headers,host:target.host,connection:"close"};
+          // A real CLI executes only lab_check. Replay recorded collaboration
+          // shapes at the relay, without ever invoking or contacting a worker.
+          if(agents && n>=1){
+            const body=JSON.parse(headers["content-encoding"]==="zstd"?zstdDecompressSync(bytes):bytes);
+            const call=body.input.find(x=>x.type==="function_call"&&x.call_id==="call_in_lab0");
+            Object.assign(call,{name:"spawn_agent",namespace:"collaboration",arguments:'{"task_name":"worker"}'});
+            body.input.find(x=>x.type==="function_call_output"&&x.call_id===call.call_id).output='{"task_name":"/root/worker"}';
+            const at=body.input.findIndex(x=>x.role==="user"&&x.content[0].text==="NEW_STEER_222");
+            if(at>=0){
+              const user=body.input[at], meta=user.internal_chat_message_metadata_passthrough;
+              const mail=delay=>{
+                const stamp=(Math.floor(meta.create_time*1000)-delay).toString(16).padStart(12,"0");
+                return {type:"agent_message",id:"amsg_"+stamp.slice(0,8)+"-"+stamp.slice(8)+"-7123-9000-abcdefabcdef",
+                  author:"/root/worker",recipient:"/root",content:user.content,
+                  internal_chat_message_metadata_passthrough:{turn_id:meta.turn_id,create_time:meta.create_time,
+                    content_item_metadata:[{provenance:{type:"tool",namespace:"collaboration"}}]}};
+              };
+              body.input.splice(at,1,...(batch?[mail(3000),mail(8000),user,mail(100)]:[mail(3000)]));
+            }
+            bytes=Buffer.from(JSON.stringify(body));
+            delete headers["content-encoding"];delete headers["transfer-encoding"];
+            headers["content-length"]=String(bytes.length);
+          }
+          if(late && n===2){
             assert(original && lateOutput);
             await wait(30);
             lateOutput();
@@ -279,10 +312,10 @@ async function trial(mode,port){
             original.destroy();
             await closed.promise;
           }
-          const send=http.request(target,{method:"POST",headers:{...req.headers,host:target.host,connection:"close"}},response=>{
+          const send=http.request(target,{method:"POST",headers},response=>{
             res.writeHead(response.statusCode,response.headers);
             response.on("error",()=>res.destroy());
-            if(n!==1)return response.pipe(res);
+            if(!late || n!==1)return response.pipe(res);
             original=response;
             let tail="";
             response.on("data",chunk=>{
@@ -292,6 +325,7 @@ async function trial(mode,port){
             });
             response.on("end",()=>res.end());
           });
+          if(!late)res.once("close",()=>send.destroy());
           send.on("error",()=>res.destroy());
           send.end(bytes);
         }catch(e){problem=e;res.destroy();finished.resolve("relay-error")}
@@ -329,19 +363,19 @@ async function trial(mode,port){
     await wait(130);
     if(problem)throw problem;
     const posts=rows().filter(r=>r.threadId===threadId);
-    const ordered=!late || (posts.every(x=>x.textPass && !x.rewrite) && posts[pre+1]?.steerProof==="user-before-output" &&
+    const ordered=!late || (posts.every(x=>x.textPass && !x.rewrite) && posts[pre+1]?.steerProof===(agents?"agent-message":"user-before-output") &&
       posts[pre]?.setupTrace.proof==="steer-native" && posts[pre+1].inputItems===posts[pre].inputItems+1+Number(mode.includes("kept")));
     const pass=series?status==="completed" && seenAnswer && seen.length===schedule.length && calls.length===3 &&
       !queued.length && idsSeen.size===13 && (control ? !posts.length : posts.length===seen.length &&
       posts.filter(p=>p.continuation==="steer").length===11 && posts.every(p=>p.status===200 && p.setupTrace.attempts===1)):
-      ordered && calls.length===(sessions?0:pre)+Number(withTool) && steered && compactions===expectedWindows &&
+      ordered && (!agents || posts[pre+1]?.steerProof==="agent-message") && calls.length===(sessions?0:pre)+Number(withTool) && steered && compactions===expectedWindows &&
       seen.length===pre+(withTool?3:2) && status==="completed" && seenAnswer && (control ? !posts.length :
         posts.length===seen.length+compactions && (interrupt ? !posts[pre+1].continuation : posts[pre+1+Number(compact)].continuation==="steer") &&
         (!(clock || sessions) || (posts[pre].setupTrace.proof==="steer-native" &&
           posts[pre+1].steerProof===(sessions?"user-sessions":"user-clock"))) &&
         posts.filter(p=>p.setupTrace.proof==="compaction").length===compactions &&
         posts.every(p=>p.status===200 && p.setupTrace.attempts===1));
-    console.log(JSON.stringify({mode,pass,textPass:posts.filter(p=>p.textPass).length,userMessages:idsSeen.size,toolCalls:calls.length,steered,status,seenAnswer,accepted:seen.length+compactions,compactions,...(late?{proof:posts[pre+1]?.steerProof,declined:posts[pre+1]?.steerDeclined,counts:posts.map(p=>p.inputItems)}:{}),cam:summarize(posts)}));
+    console.log(JSON.stringify({mode,pass,textPass:posts.filter(p=>p.textPass).length,userMessages:idsSeen.size,toolCalls:calls.length,steered,status,seenAnswer,accepted:seen.length+compactions,compactions,...(late||agents?{proof:posts[pre+1]?.steerProof,declined:posts[pre+1]?.steerDeclined,counts:posts.map(p=>p.inputItems)}:{}),cam:summarize(posts)}));
     if(!pass)process.exitCode=1;
   }finally{
     if(client&&client.exitCode===null){const end=once(client,"exit");client.kill();await end}
@@ -386,6 +420,9 @@ await run(trial, [
   "steer-native-after-interrupt-partial",
   "control-native-after-interrupt-bare-reason-custom",
   "steer-native-after-interrupt-bare-reason-custom",
+  "steer-native-after-agents-bare-reason-custom",
+  "steer-native-after-agents-mailbox-partial",
+  "steer-native-after-agents-late-kept-comment",
   "steer-native-after-late",
   "steer-native-after-late-comment",
   "steer-native-after-late-kept-comment",

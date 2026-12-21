@@ -1,0 +1,29 @@
+#!/bin/sh
+# Run this Codex process through the local generation profile only.
+# No config writes. The engine must be ready before Codex sends its first POST.
+set -eu
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+(
+  cd "$here"
+  CAM_MAX_BODY_MIB="${CAM_MAX_BODY_MIB:-512}" ./plugin/scripts/launch --input-type=module - <<'JS'
+import {readFileSync} from "node:fs";
+import {join} from "node:path";
+import {codexHome} from "./plugin/src/adapters/codex/codexconfig.ts";
+import {buildOf, DEFAULT_PORT, ensureEngine} from "./plugin/src/engine.ts";
+const port = Number(process.env.CAM_ENGINE_PORT || DEFAULT_PORT);
+const path = join(codexHome(), "cam.config.toml");
+const base = "http://localhost:" + port + "/__cam/generate/backend-api/codex";
+let profile;
+try { profile = readFileSync(path, "utf8"); } catch {}
+if (!profile?.split(/\r?\n/).includes('openai_base_url = "' + base + '"')) {
+  console.error("CAM generation profile missing or configured for a different endpoint. Check " + path);
+  process.exit(1);
+}
+const {health} = await ensureEngine({client:"codex",port});
+if (!health || health.build !== buildOf()) {
+  console.error("CAM generation engine unavailable or running a different build. Codex was not started.");
+  process.exit(1);
+}
+JS
+)
+exec codex -p cam "$@"

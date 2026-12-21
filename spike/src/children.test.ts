@@ -69,3 +69,34 @@ test("composer predictions are not registered as side chats", () => {
   assert.equal(childOf({ ...identity, turnTrigger: "user" }, sessionsDir, at)?.child.kind, "side");
   assert.equal(childOf({ threadId: SIDE, forkedFrom: MAIN }, sessionsDir, at)?.child.kind, "side", "older metadata remains compatible");
 });
+
+test("agent fallback verifies the registered local thread and exact complete deliveries", async t=>{
+  const { DatabaseSync } = await import("node:sqlite");
+  const { recordedDeliveries } = await import("../../plugin/src/adapters/codex/children.ts");
+  const { rmSync } = await import("node:fs");
+  const dir=mkdtempSync(join(tmpdir(),"cam-agent-test-"));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const sessions=join(dir,"sessions"), thread="01960000-0123-7002-a000-010203040506";
+  mkdirSync(sessions);
+  writeFileSync(join(dir,"config.toml"),'sqlite_home = "."\n');
+  const file=join(sessions,"rollout-"+thread+".jsonl");
+  const db=new DatabaseSync(join(dir,"state_5.sqlite"));
+  try{
+    db.exec("CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT)");
+    db.prepare("INSERT INTO threads VALUES(?,?)").run(thread,file);
+  } finally {db.close()}
+  const a={type:"agent_message",id:"a",author:"/root/a",content:[{type:"input_text",text:"hello"}]};
+  const b={...a,id:"b"};
+  const line=(payload:object)=>JSON.stringify({type:"response_item",payload});
+  writeFileSync(file,"z".repeat(600000)+"\n"+line(a)+"\n"+line(b));
+  assert(recordedDeliveries(sessions,thread,[a]));
+  assert(!recordedDeliveries(sessions,thread,[b]));
+  writeFileSync(file,line(a)+"\n"+line(b)+"\n");
+  assert(recordedDeliveries(sessions,thread,[a,b]));
+  assert(!recordedDeliveries(sessions,thread,[b,a]));
+  assert(!recordedDeliveries(sessions,thread,[{...a,content:[]}]));
+  assert(!recordedDeliveries(sessions,thread,[{...b,author:"/root/c"}]));
+  assert(!recordedDeliveries(sessions,thread.slice(0,-1)+"0",[a]));
+  writeFileSync(file,line(a)+"\n"+line(a)+"\n");
+  assert(!recordedDeliveries(sessions,thread,[a]));
+});
