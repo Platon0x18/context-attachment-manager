@@ -57,3 +57,32 @@ test("oversized terminal or tool event never grants a continuation",()=>{
   assert.ok(!scan(start+item+huge+end).fence.calls);
   assert.ok(!scan(start+item+end.replace('"completed"', '"completed","extra":"'+"x".repeat(300000)+'"')).fence.calls);
 });
+
+test("failure metadata cannot be superseded by a later completed frame", () => {
+  for (const kind of ["response.failed", "response.incomplete", "error"]) {
+    for (const name of ["", "event: " + kind + "\n"]) {
+      const r = scan(start + item + name + event(kind, {}) + end);
+      assert.ok(r.interrupted);
+      assert.ok(!r.fence.calls);
+    }
+  }
+  const r = scan(start + item + end.replace('"r"', '"other"') + end);
+  assert.ok(r.interrupted);
+  assert.ok(!r.fence.calls);
+});
+
+test("a missing creation ID permits clean EOF but cannot prove a disconnected tool call", () => {
+  for (const fields of [{}, {response:{}}]) {
+    const created = event("response.created", fields);
+    const r = scan(created + item + end);
+    assert.equal(r.interrupted, false);
+    assert.equal(r.fence.calls, undefined);
+    assert.ok(scan(created + item).interrupted);
+    assert.ok(scan(created + start + item + end).interrupted);
+    assert.ok(scan(created + event("response.output_item.done", {item:call, response_id:"other"}) + end).interrupted);
+    assert.ok(scan(created + item + event("response.failed", {}) + end).interrupted);
+  }
+  for (const id of [null, 0, "", "bad id"]) {
+    assert.ok(scan(event("response.created", {response:{id}}) + item + end).interrupted);
+  }
+});

@@ -11,7 +11,7 @@ import type { Duplex } from "node:stream";
 import { buffer } from "node:stream/consumers";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { gunzipSync, gzipSync } from "node:zlib";
+import { brotliCompressSync, deflateSync, gunzipSync, gzipSync, zstdCompressSync } from "node:zlib";
 import { WsDecoder, wsFrame } from "../../plugin/src/core/engine/ws-frames.ts";
 import { writeSelection } from "../../plugin/src/core/selection.ts";
 import { readUsage } from "../../plugin/src/core/usage.ts";
@@ -27,7 +27,7 @@ async function bounded<T>(promise: Promise<T>, message: string, ms = 2000): Prom
   } finally { clearTimeout(timer!); }
 }
 
-async function fixture(t: TestContext, handler: http.RequestListener, connectDelay = 0, engineArgs: string[] = [], failures = 0, guard = false) {
+async function fixture(t: TestContext, handler: http.RequestListener, connectDelay = 0, engineArgs: string[] = [], failures = 0, guard = false, failDialAt = 0) {
   const root = mkdtempSync(join(tmpdir(), "cam-http-lifecycle-"));
   if (guard) writeFileSync(join(root, "codex-stop-replay"), "");
   const upstream = http.createServer(handler);
@@ -40,7 +40,7 @@ async function fixture(t: TestContext, handler: http.RequestListener, connectDel
   const upstreamPort = (upstream.address() as { port: number }).port;
   const port = await engineTestPort("http");
   const child = spawn(process.execPath, [fileURLToPath(new URL("./proxy-http-fixture.ts", import.meta.url))], {
-    env: { ...process.env, CAM_DATA_DIR: root, CODEX_HOME: root, CODEX_SQLITE_HOME: root, CLAUDE_CONFIG_DIR: root, CAM_TEST_PROXY_PORT: String(port), CAM_TEST_UPSTREAM_PORT: String(upstreamPort), CAM_TEST_SETUP_FAILURES: String(failures), CAM_TEST_CONNECT_DELAY: String(connectDelay), CAM_TEST_ENGINE_ARGS: engineArgs.join(" "), NO_PROXY: "*", no_proxy: "*" },
+    env: { ...process.env, CAM_DATA_DIR: root, CODEX_HOME: root, CODEX_SQLITE_HOME: root, CLAUDE_CONFIG_DIR: root, CAM_TEST_PROXY_PORT: String(port), CAM_TEST_UPSTREAM_PORT: String(upstreamPort), CAM_TEST_SETUP_FAILURES: String(failures), CAM_TEST_FAIL_DIAL_AT: String(failDialAt), CAM_TEST_CONNECT_DELAY: String(connectDelay), CAM_TEST_ENGINE_ARGS: engineArgs.join(" "), NO_PROXY: "*", no_proxy: "*" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let output = "";
@@ -491,5 +491,204 @@ for (const explicit of [true,false]) test("single-use continuation after abrupt 
   const next = () => post([call,result]).then(r=>r.status);
   assert.deepEqual((await Promise.all([next(),next()])).sort(),[200,400]);
   assert.equal((await post([])).status,400);
+  assert.equal(accepted,2);
+});
+
+// Keep the original wire bytes even if a gzip trailer is missing.
+function guardedResponse(port: number, turn: string, input: unknown[], path = "responses") {
+  return new Promise<http.IncomingMessage>((resolve, reject) => {
+    const req = http.request({
+      hostname: "127.0.0.1", port, path: "/backend-api/codex/" + path, method: "POST",
+      headers: { "content-type": "application/json",
+        "x-codex-turn-metadata": JSON.stringify({ thread_id: THREAD, turn_id: turn }) },
+      signal: AbortSignal.timeout(5000),
+    }, resolve);
+    req.once("error", reject);
+    req.end(JSON.stringify({ input, stream: true }));
+  });
+}
+
+async function guardedPost(port: number, turn: string, input: unknown[] = [], path = "responses") {
+  const response = await guardedResponse(port, turn, input, path);
+  const bytes = await buffer(response);
+  return { status: response.statusCode, coding: response.headers["content-encoding"], bytes, text: bytes.toString() };
+}
+
+test("missing MIME, premature EOF and ambiguous upstream gateway failures", async t => {
+  let accepted = 0;
+  const statuses = [200, 200, 500, 502, 503, 504];
+  const {port} = await fixture(t, async (req,res) => {
+    await buffer(req);
+    const code = statuses[accepted++];
+    res.writeHead(code ?? 500);
+    res.end(accepted === 2 ? "data: {" : "");
+  }, 0, [], 0, true);
+  for (const [index,code] of statuses.entries()) {
+    const turn = "case-" + index;
+    assert.equal((await guardedPost(port,turn)).status, code);
+    const retry = await guardedPost(port,turn);
+    assert.equal(retry.status,400);
+    assert.equal(JSON.parse(retry.text).error.code,"cam_outcome_unknown");
+    assert.equal(accepted,index+1);
+  }
+});
+
+test("block a concurrent duplicate without canceling the first request or an independent turn", async t => {
+  let accepted = 0;
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const {port} = await fixture(t, async (req,res) => {
+    await buffer(req);
+    if (++accepted === 1) {
+      started.resolve();
+      await release.promise;
+    }
+    res.writeHead(200, {"content-type":"text/event-stream"});
+    res.end('data: {"type":"response.completed","response":{"id":"r","status":"completed","output":[]}}\n\n');
+  }, 0, [], 0, true);
+  const input = [{type:"message",content:"x".repeat(2*1024*1024)}];
+  const first = guardedPost(port,"same",input);
+  try {
+    await bounded(started.promise,"original not received");
+    const duplicate = await guardedPost(port,"same",input);
+    assert.equal(duplicate.status,400);
+    assert.equal(JSON.parse(duplicate.text).error.code,"cam_request_in_progress");
+    assert.equal((await guardedPost(port,"other",input)).status,200);
+    assert.equal(accepted,2);
+  } finally {
+    release.resolve();
+    assert.equal((await first).status,200);
+  }
+});
+
+test("a verified continuation survives a pre-dispatch connection failure", async t => {
+  let accepted = 0;
+  const call = {type:"function_call",name:"update_plan",call_id:"step",arguments:"{}"};
+  const pair = [call,{type:"function_call_output",call_id:"step",output:"done"}];
+  const {port} = await fixture(t, async (req,res) => {
+    await buffer(req);
+    const first = ++accepted === 1;
+    res.writeHead(200, {"content-type":"text/event-stream"});
+    const response = {id:first ? "r1" : "r2",status:"completed",output:first ? [call] : []};
+    res.write("data: "+JSON.stringify({type:"response.completed",response})+"\n\n");
+    if (first) setTimeout(()=>res.destroy(),60);
+    else res.end();
+  }, 0, [], 0, true, 2);
+  await assert.rejects(guardedPost(port,"step"),/terminated|reset|aborted/i);
+  const missed = await guardedPost(port,"step",pair);
+  assert.equal(missed.status,400);
+  assert.equal(JSON.parse(missed.text).error.code,"cam_not_delivered");
+  assert.equal(accepted,1);
+  assert.equal((await guardedPost(port,"step",pair)).status,200);
+  assert.equal((await guardedPost(port,"step",pair)).status,400);
+  assert.equal(accepted,2);
+});
+
+test("streaming 2xx requires a terminal event even with compression or no body", async t => {
+  const start = 'data: {"type":"response.created","response":{"id":"r"}}\n\n';
+  const done = start + 'data: {"type":"response.completed","response":{"id":"r","status":"completed","output":[]}}\n\n';
+  const cases = [
+    {status:202, body:Buffer.alloc(0)}, {status:204, body:Buffer.alloc(0)},
+    {status:200, coding:"gzip", body:gzipSync("")},
+    {status:200, coding:"gzip", body:gzipSync(start)},
+    {status:200, coding:"gzip", body:gzipSync(done).subarray(0,-4)},
+    {status:200, coding:"gzip", body:Buffer.from(done)},
+    {status:200, coding:"deflate", body:Buffer.concat([deflateSync(done),Buffer.from("junk")])},
+    {status:200, coding:"unknown", body:Buffer.from(done)},
+    {status:200, coding:"gzip", body:gzipSync(done), complete:true},
+    {status:200, coding:"br", body:brotliCompressSync(done), complete:true},
+    {status:200, coding:"deflate", body:deflateSync(done), complete:true},
+    {status:200, coding:"zstd", body:zstdCompressSync(done), complete:true},
+    {status:201, body:Buffer.from(done), complete:true},
+  ];
+  let accepted = 0;
+  let index = 0;
+  let fixedLength = false;
+  const {port} = await fixture(t, async (req,res) => {
+    await buffer(req);
+    accepted++;
+    const {status,coding,body} = cases[index];
+    if (fixedLength) res.setHeader("content-length", body.length);
+    if (coding) res.setHeader("content-encoding", coding);
+    res.writeHead(status);
+    if (body.length) res.write(body.subarray(0,1));
+    res.end(body.subarray(1));
+  }, 0, [], 0, true);
+  for (const fixed of [false,true]) for (const [i,c] of cases.entries()) {
+    index = i;
+    fixedLength = fixed;
+    const post = () => guardedPost(port, "encoded-" + fixed + "-" + i);
+    const before = accepted;
+    const first = await post();
+    assert.equal(first.status, c.status);
+    assert.equal(first.coding, c.coding);
+    assert.deepEqual(first.bytes, c.body);
+    const retry = await post();
+    assert.equal(retry.status, c.complete ? c.status : 400, "case " + i);
+    if (!c.complete) assert.equal(JSON.parse(retry.text).error.code, "cam_outcome_unknown");
+    assert.equal(accepted - before, c.complete ? 2 : 1);
+  }
+});
+
+test("a missing creation ID permits a clean follow-up but never resumes a broken response", async t => {
+  const call = {type:"function_call",name:"update_plan",call_id:"step",arguments:"{}"};
+  const pair = [call,{type:"function_call_output",call_id:"step",output:"done"}];
+  let accepted = 0;
+  const {port} = await fixture(t, async (req,res) => {
+    await buffer(req);
+    const n = ++accepted;
+    res.writeHead(200, {"content-type":"text/event-stream"});
+    res.write('data: {"type":"response.created"}\n\n');
+    const response = {id:"r",status:"completed",output:n === 2 ? [] : [call]};
+    res.write("data: " + JSON.stringify({type:"response.completed",response}) + "\n\n");
+    if (n === 3) setTimeout(() => res.destroy(),60);
+    else res.end();
+  }, 0, [], 0, true);
+  assert.equal((await guardedPost(port,"clean")).status,200);
+  assert.equal((await guardedPost(port,"clean",pair)).status,200);
+  await assert.rejects(guardedPost(port,"cut"),/terminated|reset|aborted/i);
+  const retry = await guardedPost(port,"cut",pair);
+  assert.equal(retry.status,400);
+  assert.equal(JSON.parse(retry.text).error.code,"cam_outcome_unknown");
+  assert.equal(accepted,3);
+});
+
+test("a clean tool response cannot clear another request's uncertain outcome in the same turn", async t => {
+  const call = {type:"function_call", name:"update_plan", call_id:"fresh", arguments:"{}"};
+  const unrelated = [{type:"message",role:"user",content:"B"}];
+  const started = Promise.withResolvers<http.ServerResponse>();
+  let tool: http.ServerResponse | undefined;
+  let accepted = 0;
+  const {port} = await fixture(t, async (req,res) => {
+    await buffer(req);
+    if (++accepted === 1) return started.resolve(res);
+    if (accepted > 2) return res.writeHead(409).end();
+    tool = res;
+    res.writeHead(200, {"content-type":"text/event-stream"});
+    const response = {id:"r",status:"completed",output:[call]};
+    res.write("data: " + JSON.stringify({type:"response.completed",response}) + "\n\n");
+  }, 0, [], 0, true);
+  const turn = "overlap";
+  const pending = guardedPost(port,turn,unrelated);
+  const server = await bounded(started.promise,"missing first POST");
+  const a = await guardedResponse(port,turn,[]);
+  assert.equal(a.statusCode,200);
+  const chunks = a[Symbol.asyncIterator]();
+  let frames = "";
+  while (!frames.endsWith("\n\n")) {
+    const next = await chunks.next();
+    assert.ok(!next.done);
+    frames += next.value.toString();
+  }
+  assert.match(frames,/response.completed/);
+  server.writeHead(502).end();
+  assert.equal((await pending).status,502);
+  tool!.end();
+  assert.ok((await chunks.next()).done);
+  for (const input of [unrelated,[call,{type:"function_call_output",call_id:"fresh",output:"done"}]]) {
+    const retry = await guardedPost(port,turn,input);
+    assert.equal(retry.status,400);
+    assert.equal(JSON.parse(retry.text).error.code,"cam_outcome_unknown");
+  }
   assert.equal(accepted,2);
 });

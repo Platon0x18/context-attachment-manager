@@ -1,3 +1,6 @@
+import { Transform, type Readable } from "node:stream";
+import zlib from "node:zlib";
+
 // Only retain short IDs between requests. Never store arguments or results in the guard.
 type Item = Record<string, unknown>;
 type Calls = Map<string, string>;
@@ -39,7 +42,11 @@ export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: 
   let name = "", data = "", line = "";
   let overflow = false;
   const limit = 256 * 1024;
+  // Some SSE providers omit the ID on response.created. A valid terminal
+  // event can still complete a clean stream, but cannot prove a lost reply.
+  let created = false;
   let started: string | undefined;
+  let itemResponseId: string | undefined;
   let conflict = false;
   const items: Calls = new Map();
   function collect(calls: Calls, item: Item) {
@@ -50,7 +57,9 @@ export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: 
     calls.set(id, item.type);
   }
   function dispatch() {
-    if (completed || (name && !["response.created","response.output_item.done","response.completed"].includes(name))) return;
+    if (completed) return;
+    if (["response.failed","response.incomplete","error"].includes(name)) conflict = true;
+    if (name && !["response.created","response.output_item.done","response.completed"].includes(name)) return;
     if (overflow) { conflict = true; return; }
     if (!data) return;
     let e;
@@ -58,20 +67,26 @@ export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: 
     if (name && name !== e?.type) { conflict = true; return; }
     const response = e?.response;
     if (e?.type === "response.created") {
-      if (started || !valid(response?.id)) conflict = true;
-      else started = response.id;
+      if (created || (response !== undefined && (!response || typeof response !== "object" || Array.isArray(response))) ||
+          (response?.id !== undefined && !valid(response.id))) conflict = true;
+      else started = response?.id;
+      created = true;
       return;
     }
     if (e?.type === "response.output_item.done") {
-      if (!started || (e.response_id != null && e.response_id !== started)) conflict = true;
-      else collect(items, e.item);
+      if (!created) conflict = true;
+      if (e.response_id != null) {
+        if (!valid(e.response_id) || (itemResponseId && itemResponseId !== e.response_id)) conflict = true;
+        else itemResponseId = e.response_id;
+      }
+      collect(items, e.item);
       return;
     }
     if (["response.failed","response.incomplete","error"].includes(e?.type)) conflict = true;
     if (e?.type !== "response.completed") return;
     if (trace) trace.proof = "invalid-terminal";
-    if ((requireStart && !started) || !valid(response?.id) || response.status !== "completed" || response.error != null ||
-        (started && started !== response.id)) return;
+    if ((requireStart && !created) || !valid(response?.id) || response.status !== "completed" || response.error != null ||
+        (started && started !== response.id) || (itemResponseId && itemResponseId !== response.id)) { conflict = true; return; }
     completed = true;
     const calls: Calls = new Map();
     if (Array.isArray(response.output)) for (const item of response.output) collect(calls,item);
@@ -80,9 +95,10 @@ export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: 
     // An explicit terminal list of calls must agree with the streamed list.
     if (items.size && calls.size && (calls.size !== items.size ||
         [...items].some(([id,type])=>calls.get(id)!==type))) conflict = true;
-    if (trace) trace.proof = !history ? "history" : conflict ? "conflict" :
+    const unlinked = created && !started;
+    if (trace) trace.proof = !history ? "history" : conflict ? "conflict" : unlinked ? "no-proof" :
       calls.size ? "terminal" : items.size ? "streamed" : "no-call";
-    if (history && !conflict && (calls.size || items.size)) onTool(calls.size ? calls : items);
+    if (history && !conflict && !unlinked && (calls.size || items.size)) onTool(calls.size ? calls : items);
   }
   return {
     push(chunk: Buffer) {
@@ -105,7 +121,70 @@ export function responseEvents(history: ReturnType<typeof toolHistory>, onTool: 
         start = end + 1;
       }
     },
-    started: () => !!started,
-    interrupted: () => !completed,
+    interrupted: () => !completed || conflict,
+    invalidate: () => {
+      conflict = true;
+      if (trace) trace.proof = "conflict";
+    },
   };
+}
+
+// Inspect a compressed stream without changing its bytes or headers. Apply
+// backpressure to the source and wait for checksum validation before EOF.
+export function inspectEncodedSSE(source: Readable, coding: string, events: ReturnType<typeof responseEvents>, contentLength?: number) {
+  const decoder = coding === "gzip" || coding === "x-gzip" ? zlib.createGunzip()
+    : coding === "br" ? zlib.createBrotliDecompress()
+    : coding === "zstd" ? zlib.createZstdDecompress()
+    : coding === "deflate" ? zlib.createInflate() : null;
+  if (!decoder) return source; // No decoded terminal event, so fail closed.
+
+  let decodedBytes = 0;
+  let wireBytes = 0;
+  let flushing = false;
+  let pending: (() => void) | undefined;
+  const release = () => {
+    const done = pending;
+    pending = undefined;
+    done?.();
+  };
+  const abandon = () => {
+    events.invalidate();
+    decoder.destroy();
+    release();
+  };
+  decoder.on("error", abandon);
+  // Some codecs end their readable side early on trailing garbage. Waiting
+  // for another end in flush would stall both the client and the guard.
+  decoder.once("end", () => {
+    if (!flushing || decoder.bytesWritten !== wireBytes) abandon();
+    else release();
+  });
+  decoder.on("data", (chunk: Buffer) => {
+    decodedBytes += chunk.length;
+    if (decodedBytes > 128 * 1024 * 1024) abandon();
+    else events.push(chunk);
+  });
+  const wire = new Transform({
+    transform(chunk, _encoding, next) {
+      if (flushing) abandon();
+      if (decoder.destroyed) return next(null, chunk);
+      pending = () => next(null, chunk);
+      wireBytes += chunk.length;
+      // A client with Content-Length need not wait for EOF. Finish checking
+      // the trailer before releasing that last chunk to the client.
+      if (wireBytes === contentLength) {
+        flushing = true;
+        decoder.end(chunk);
+      } else decoder.write(chunk, release);
+    },
+    flush(next) {
+      if (flushing || decoder.destroyed) return next();
+      flushing = true;
+      pending = next;
+      decoder.end();
+    },
+  });
+  wire.once("close", () => decoder.destroy());
+  source.once("error", error => wire.destroy(error));
+  return source.pipe(wire);
 }

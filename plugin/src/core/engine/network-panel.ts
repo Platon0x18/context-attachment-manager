@@ -21,7 +21,8 @@ export function networkPanel(root: string) {
       if (!r) return;
       r.duration = Date.now()-r.time;
       r.status = status;
-      r.result = !r.trace.attempts ? "Повтор остановлен" : error === "cam_not_delivered" ? "Не доставлено" :
+      r.result = error === "cam_request_in_progress" ? "Запрос уже выполняется" :
+        !r.trace.attempts ? "Повтор остановлен" : error === "cam_not_delivered" ? "Не доставлено" :
         error === "cam_outcome_unknown" ? "Исход неизвестен" : error === "cam_missing_completion" ? "Нет финала SSE" :
         error ? "Прервано" : status >= 400 ? "Ошибка сервиса" : r.trace.attempts > 1 ? "Связь восстановлена" : "Готово";
     },

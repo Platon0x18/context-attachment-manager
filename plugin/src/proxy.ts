@@ -52,7 +52,7 @@ import { uploadLimit } from "./core/engine/adaptive.ts";
 import { networkPanel } from "./core/engine/network-panel.ts";
 import { BodyTooLarge, readManagedBody, requestLimit } from "./core/engine/request-body.ts";
 import { isEntryPoint } from "./core/entry.ts";
-import { responseEvents, toolHistory, provesProgress, type Fence } from "./core/engine/continuation.ts";
+import { inspectEncodedSSE, responseEvents, toolHistory, provesProgress, type Fence } from "./core/engine/continuation.ts";
 import { LruCache } from "./core/memory.ts";
 import { migrateDataOnce } from "./core/migrate-data.ts";
 import { claudeRequestStatsDirOf, claudeSelectionDirOf, dataDir, pixelCacheDirOf, selectionDirOf } from "./core/paths.ts";
@@ -212,6 +212,8 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
   const network = networkPanel(root);
   const limitBytesH1 = stopReplay ? uploadLimit(root) : 0;
   const interrupted = new LruCache<Fence>(256);
+  // Keep an extra entry only while this exact request is in flight.
+  const activeBodies = new Set<string>();
   // Compare consecutive wire bodies only within a turn. No digest or key in logs.
   const compareKey = stopReplay ? randomBytes(32) : null;
   const previousBody = new LruCache<string>(256);
@@ -519,15 +521,27 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     let history: ReturnType<typeof toolHistory>;
     let fence: Fence | undefined;
     let continuing = false;
+    let reserved: Fence | undefined;
+    let activeBody: string | undefined;
+    // Restore only if this request still owns the reservation.
+    const restoreProof = () => {
+      if (!turnKey || !reserved || !fence || interrupted.get(turnKey) !== fence) return;
+      interrupted.set(turnKey, reserved);
+      reserved = undefined;
+    };
     const activeFence = () => {
       const entry = turnKey ? interrupted.get(turnKey) : undefined;
       return entry && entry.until > performance.now() ? entry : undefined;
     };
     const rememberInterruption = (calls?: Fence["calls"]) => {
       if (!turnKey) return;
-      // Late close/error callbacks must not overwrite a newer request's fence.
       const current = activeFence();
-      if (current && current !== fence) return;
+      if (current && current !== fence) {
+        // A late callback from a consumed proof cannot revoke its successor.
+        // But an independent in-flight POST with an unknown outcome must
+        // supersede a provisional proof so its owner's EOF cannot clear it.
+        if (fence || calls) return;
+      }
       if (!fence) fence = { until: 0 };
       // Start the full protection window at interruption, even on a slow upload.
       fence.until = performance.now() + 300_000;
@@ -591,6 +605,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     const finish = (error?: string) => {
       if (finished) return;
       finished = true;
+      if (activeBody) activeBodies.delete(activeBody);
       if (setupTrace) network.end(id, status, error);
       try {
         if (resolveSizes && claudeSession) {
@@ -610,8 +625,9 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     // Codex CLI 0.179 retries 502, 424 and 409. A local 400 rejects automatic
     // replay without claiming that the provider returned a response.
     const stop = (undelivered: boolean) => {
-      const code = undelivered ? "cam_not_delivered" : "cam_outcome_unknown";
-      const message = say(currentLang(), undelivered ? "proxy.notDelivered" : "proxy.outcomeUnknown");
+      const active = setupTrace?.proof === "already-active";
+      const code = active ? "cam_request_in_progress" : undelivered ? "cam_not_delivered" : "cam_outcome_unknown";
+      const message = say(currentLang(), active ? "proxy.inProgress" : undelivered ? "proxy.notDelivered" : "proxy.outcomeUnknown");
       extra = { ...extra, localStatus: 400, localError: code };
       res.writeHead(400, { "content-type": "application/json", "cache-control": "no-store" });
       res.end(JSON.stringify({ error: { type: "cam_error", code, message } }));
@@ -634,6 +650,7 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     res.once("close", () => {
       if (!res.writableFinished) {
         if (setupTrace?.stage === "dispatch" || setupTrace?.stage === "headers") rememberInterruption();
+        if (setupTrace?.stage === "connect" || setupTrace?.stage === "refused") restoreProof();
         connecting.abort();
         finish("client closed before the response ended");
       }
@@ -720,6 +737,14 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
       const target = { host: upstream, port: route.port ?? (route.protocol === "http:" ? 80 : 443), secure: route.protocol !== "http:", via: viaOf(upstream) };
       // Check and consume the proof synchronously just before dispatch, even
       // if another request changed the fence while this body was being read.
+      if (res.destroyed || connecting.signal.aborted) return;
+      const digest = turnKey && compareKey && body ? createHmac("sha256", compareKey).update(body).digest("hex") : null;
+      const key = digest && turnKey ? turnKey + ":" + digest : null;
+      if (key && activeBodies.has(key)) {
+        if (setupTrace) setupTrace.proof = "already-active";
+        stop(false);
+        return;
+      }
       const prior = activeFence();
       if (prior) {
         if (!provesProgress(prior, history)) {
@@ -727,13 +752,17 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
           stop(false);
           return;
         }
+        reserved = prior;
         continuing = true;
         fence = { until: performance.now() + 300_000 };
         interrupted.set(turnKey!, fence);
       }
+      if (key) {
+        activeBody = key;
+        activeBodies.add(key);
+      }
       if (turnKey && compareKey) {
-        if (body && body.length <= 1024 * 1024) {
-          const digest = createHmac("sha256", compareKey).update(body).digest("hex");
+        if (digest && body && body.length <= 1024 * 1024) {
           const previous = previousBody.get(turnKey);
           if (previous) extra.sameWireBody = digest === previous;
           previousBody.set(turnKey, digest);
@@ -743,6 +772,9 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
         // The client can cancel while the request is on its way.
         if (res.destroyed) { attempts.length = 0; answer.cancel(); return; }
         status = answer.status;
+        // A gateway failure does not prove a POST was rejected before dispatch.
+        // Preserve the first response and stop automatic replay in this turn.
+        if (guarded && status >= 500 && status < 600) rememberInterruption();
         if (status >= 200 && status < 300 && edited && report?.handoff) deliveredTransfer?.();
         if (status !== 400) withoutTransfer = validTransfer = deliveredTransfer = undefined;
         // v0.12: how the request went out, for diagnosing (connectMs is 0 on a connection already open).
@@ -798,25 +830,31 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
         const captured: Buffer[] = [];
         const mime = String(headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
         const declared = mime === "text/event-stream";
-        const plain = !headers["content-encoding"] || headers["content-encoding"] === "identity";
+        const coding = String(headers["content-encoding"] ?? "").trim().toLowerCase();
+        const plain = !coding || coding === "identity";
         if (setupTrace && !imageRequest) {
           setupTrace.media = ["text/event-stream","application/json","text/plain","application/octet-stream",""].includes(mime) ? mime || "missing" : "other";
           setupTrace.proof = !plain ? "encoded" : streaming ? "pending" : "not-streaming";
         }
-        const events = !imageRequest && turnKey && status === 200 && plain && (declared || streaming)
-          ? responseEvents(history, rememberInterruption, setupTrace, !declared) : null;
-        stream.on("data", (chunk: Buffer) => {
-          events?.push(chunk);
+        // The CLI can retry any successful streaming response without a final
+        // event, including an empty 202/204. A decoder may fail on its trailer.
+        let encodedCalls: Fence["calls"];
+        const events = !imageRequest && turnKey && status >= 200 && status < 300 && (declared || streaming)
+          ? responseEvents(history, plain ? rememberInterruption : calls => { encodedCalls = calls; }, setupTrace, !declared) : null;
+        const wire = events && !plain ? inspectEncodedSSE(stream, coding, events, Number(headers["content-length"])) : stream;
+        wire.on("data", (chunk: Buffer) => {
+          if (plain) events?.push(chunk);
           responseBytes += chunk.length;
           if (appProfile ? responseBytes <= profileLimit : dumpDir && claudeSession && responseBytes <= 8 * 1024 * 1024) captured.push(chunk);
         });
-        stream.pipe(res);
-        stream.on("end", () => {
-          if (events?.interrupted() && (declared || events.started())) {
+        wire.pipe(res);
+        wire.on("end", () => {
+          if (events?.interrupted()) {
             rememberInterruption();
             finish("cam_missing_completion");
             return;
           }
+          if (encodedCalls && continuing && !res.destroyed) rememberInterruption(encodedCalls);
           if (events && !continuing && fence && turnKey && activeFence() === fence && !res.destroyed) {
             interrupted.delete(turnKey);
           }
@@ -836,21 +874,25 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
           finish();
         });
         // A partial response cannot be ended as if it were complete: propagate the broken stream to Codex.
-        stream.on("error", (error) => {
+        wire.on("error", (error) => {
           if (!res.writableFinished) rememberInterruption();
           finish(guarded ? "cam_stream_interrupted" : String(error));
           res.destroy(error);
         });
         // Log once, and release the upstream stream when the client no longer consumes it.
         res.on("close", () => {
-          if (!res.writableFinished) answer.cancel();
+          if (!res.writableFinished) {
+            if (wire !== stream) wire.destroy();
+            answer.cancel();
+          }
           finish(res.writableFinished ? undefined : "client closed before the response ended");
         });
       }, (error) => {
         attempts.length = 0;
         if (guarded && !res.destroyed && !res.headersSent) {
           const undelivered = setupTrace?.stage === "connect" || setupTrace?.stage === "refused";
-          if (!undelivered) rememberInterruption();
+          if (undelivered) restoreProof();
+          else rememberInterruption();
           stop(undelivered);
           return;
         }
