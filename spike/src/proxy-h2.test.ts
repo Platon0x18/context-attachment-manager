@@ -297,7 +297,14 @@ test("dedicated Codex responses use a fresh connection even for a small POST and
   assert.equal(seen.streams.length,0);
   assert.deepEqual(received,["one","lost","fresh"]);
   assert.equal(connections,3);
-  const logs=logLines(root).filter(r=>r.transport==="http");
+  // The response can reach the test before the other process appends its
+  // final log entry. Never retry the POST, only wait for its diagnostic.
+  const read=()=>logLines(root).filter(r=>r.transport==="http");
+  let logs=read();
+  for(let i=0;logs.length<3 && i<100;i++){
+    await new Promise(resolve=>setTimeout(resolve,10));
+    logs=read();
+  }
   assert.equal(logs.length,3);
   assert.ok(logs.every(r=>r.setupTrace.choice==="dedicated"&&r.setupTrace.attempts===1));
 });

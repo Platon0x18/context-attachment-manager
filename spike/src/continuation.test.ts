@@ -520,6 +520,28 @@ test("native collaboration deliveries bind the route, immutable prefix, window, 
     for(let i=0;i<=3;i++) assert(accepts([...messages.slice(0,i),user,...messages.slice(i)]));
     assert(accepts(messages));
   }
+  // Both variants of Codex AgentMessageInputContent can occur in any order.
+  // Notifications in one batch can have different lengths and send times.
+  const delivery=(example:typeof a,content:unknown[])=>({...example,content,
+    internal_chat_message_metadata_passthrough:{...meta,content_item_metadata:content.map(()=>meta.content_item_metadata[0])}});
+  const opaque={type:"encrypted_content",encrypted_content:"opaque marker"};
+  const txt={type:"input_text",text:"task update"};
+  const paired=delivery(b,[txt,opaque]);
+  for(let len=1;len<=6;len++)for(let mask=0;mask<2**len;mask++){
+    const parts=Array.from({length:len},(_,i)=>mask&(1<<i)?opaque:txt);
+    const msg=delivery(a,parts);
+    assert(accepts([msg,paired,user]));
+    assert(accepts([user,paired,msg]));
+    assert(!accepts([msg,paired,msg]));
+    const metadata=msg.internal_chat_message_metadata_passthrough;
+    assert(!accepts([{...msg,internal_chat_message_metadata_passthrough:{...metadata,
+      content_item_metadata:metadata.content_item_metadata.slice(1)}}]));
+    assert(!accepts([{...msg,internal_chat_message_metadata_passthrough:{...metadata,
+      content_item_metadata:metadata.content_item_metadata.with(-1,{provenance:{type:"tool",namespace:"other"}})}}]));
+  }
+  for(const badPart of [{type:"encrypted_content"},{...opaque,encrypted_content:""},
+    {...opaque,encrypted_content:42},{...opaque,image_url:"bad"},{type:"input_image",image_url:"bad"},
+    {type:"input_text",text:5},{...txt,call_id:"c"},null])assert(!accepts([delivery(a,[txt,badPart])]));
   assert(accepts([a,agent(4)]));
   assert(accepts([{...a,content:[{type:"input_text",text:"worker failed"}]}]));
   assert(!accepts([a,a]));

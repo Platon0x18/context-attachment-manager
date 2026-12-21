@@ -96,10 +96,10 @@ for (const mode of ["reset", "twice", "accepted", "reset-accepted", "cancel", "e
           assert(!req.complete);
           if (mode === "cancel") return controller.abort();
           if (mode === "early-response") {
-            // Deliver the headers before closing with unread request data.
-            // Otherwise a TCP reset can discard the entire 413 response.
-            res.writeHead(413, { connection: "close" }).flushHeaders();
-            setTimeout(() => res.end("limit"), 100);
+            // Complete a fixed-length reply before teardown closes the socket
+            // with unread request data. An early FIN can race the body with RST.
+            res.writeHead(413, { connection: "close", "content-length": 5 }).flushHeaders();
+            setTimeout(() => res.write("limit"), 100);
             return;
           }
           if (mode === "information") {
@@ -133,7 +133,8 @@ for (const mode of ["reset", "twice", "accepted", "reset-accepted", "cancel", "e
     if (mode === "reset" || mode === "early-response") {
       const answer = await result;
       assert.equal(answer.status, mode === "reset" ? 200 : 413);
-      await answer.body.toArray();
+      const body = Buffer.concat(await answer.body.toArray());
+      assert.equal(body.toString(), mode === "reset" ? "ok" : "limit");
     } else await assert.rejects(result);
     const recover = ["reset", "twice", "reset-accepted"].includes(mode);
     assert.equal(starts, recover ? 2 : 1);
