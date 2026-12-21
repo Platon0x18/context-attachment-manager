@@ -136,13 +136,13 @@ export function connectWebSocket(target: Target, signal: AbortSignal) {
 const policy = new AdaptiveUpload();
 export type SetupTrace = {
   limit?: number; sentBytes?: number; writeMs?: number; protocol?: "http/1.1" | "h2";
-  media?: string; proof?: string; choice?: "normal" | "size" | "cooldown" | "image"; attempts: number; stage: "connect" | "dispatch" | "headers" | "refused"; lastFailure?: string; budget?: number; phase?: string; failedAt?: string; proxy?: boolean };
+  media?: string; proof?: string; choice?: "normal" | "size" | "cooldown" | "image" | "dedicated"; attempts: number; stage: "connect" | "dispatch" | "headers" | "refused"; lastFailure?: string; budget?: number; phase?: string; failedAt?: string; proxy?: boolean };
 
 export function sendUpstream(target: Target, out: Outgoing, signal: AbortSignal, trace?: SetupTrace): Promise<Answer> {
   const key = keyOf(target);
   if (trace) {
     trace.sentBytes = out.body?.length ?? 0;
-    if (trace.choice !== "image" && trace.limit && target.secure && H2_ENABLED) trace.choice = policy.choose(key, trace.sentBytes, trace.limit);
+    if (trace.choice !== "image" && trace.choice !== "dedicated" && trace.limit && target.secure && H2_ENABLED) trace.choice = policy.choose(key, trace.sentBytes, trace.limit);
   }
   const failure = () => {
     if (!trace?.limit || signal.aborted || trace.protocol !== "h2") return;

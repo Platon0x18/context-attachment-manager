@@ -29,3 +29,11 @@ node spike/src/large-codex-request.ts --indexed
 node spike/src/large-codex-request.ts --keep-all --zstd
 node spike/scripts/cam-cli/visual.mjs window-indexed
 ```
+
+## Cancelling and steering
+
+For an explicit stop, the interrupt cases wait for an interrupted turn, check that no extra request arrived, then start a different turn on the same thread. For an in-flight correction the turn stays the same. The command cases use short local timers to let Codex generate its own running and exited command status. They cover one completed command, overlapping commands, a draft tool call, a completed reasoning item and the next tool result. The clock cases deliberately wait for the CLI to emit a time reminder.
+
+A new native user message may be followed by one command status and one time reminder. CAM checks the original input, previously completed output items, message IDs, timestamps, turn, window and provenance. A status message alone cannot authorize another attempt. A refused follow-up records a fixed reason in `steerDeclined`. This check never writes message text or command arguments to the diagnostic field.
+
+With replay protection enabled, an optional empty file named `codex-dedicated-http1` in the CAM data directory selects a fresh HTTP/1.1 connection per built-in Codex responses POST on engine start. Remove it and restart the engine to restore adaptive selection. The option avoids shared HTTP/2 streams and adds connection setup time. A broken connection after dispatch still has an uncertain outcome and cannot safely trigger automatic delivery on a second connection.

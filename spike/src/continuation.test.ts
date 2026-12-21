@@ -351,3 +351,44 @@ test("native interrupted stream: verify the entire suffix even without a complet
     opened+added({type:"image_generation_call",id:"gen"}),opened+event("response.in_progress",{response:{error:{}}})])
     assert.equal(proof(s),undefined);
 });
+
+test("native CLI status can accompany user input but cannot replace or disguise it",()=>{
+  const turn="01960000-0123-7002-a000-010203040506", now=Date.now()-250;
+  const msg=(n:number,role:string,text:string,kind:string,provenance:object)=>({
+    ...clientUser(now+n),role,content:[{type:"input_text",text}],
+    internal_chat_message_metadata_passthrough:{turn_id:turn,create_time:(now+n)/1000,
+      content_item_kinds:[kind],content_item_metadata:[{provenance}]}
+  });
+  const sessions=(n:number,text:string)=>msg(n,"developer","<command_sessions>"+text+"</command_sessions>",
+    "exec.command_sessions",{type:"harness",hook:false});
+  const user=(n:number)=>msg(n,"user","pause","user.text",{type:"user"});
+  const prefix=[firstUser,sessions(-20,"running 123 456")];
+  const t=new Date(now+40).toISOString().slice(0,19).replace("T"," ");
+  const clock=msg(40,"developer","<current_time_reminder>It is "+t+" UTC.</current_time_reminder>",
+    "current_time.reminder",{type:"tool",namespace:"clock"});
+  const u=user(1), e=sessions(45,"exited; poll to collect 123"), mixed=sessions(46,"running 456 | exited; poll to collect 123");
+  const meta=e.internal_chat_message_metadata_passthrough;
+  const bad=(m:object)=>({...e,internal_chat_message_metadata_passthrough:{...meta,...m}});
+  for(const completed of [false,true]){
+    const history=toolHistory(prefix,"lab","lab:3",undefined,undefined,turn);
+    const stream=responseEvents(history,()=>assert.fail());
+    stream.push(Buffer.from(opened+(completed?compactDone(reason):"")));
+    const steer=stream.native(now-1);
+    assert.ok(steer?.native?.required);
+    const next=[...prefix,...(completed?[reason]:[])];
+    const check=(suffix:unknown[],base:unknown[]=next,w=3)=>provesProgress({until:1,steer},
+      toolHistory([...base,...suffix],"lab","lab:"+w,steer,undefined,turn));
+    for(const valid of [[u,e],[u,mixed],[u,clock],[u,clock,e],[u,user(2),mixed],[u,sessions(42,"none")],
+      [u,sessions(42,"running 1 2 3")],[...Array.from({length:32},(_,i)=>user(i)),clock,e]])assert.ok(check(valid));
+    for(const invalid of [[clock],[e],[mixed,u],[u,e,user(2)],[u,e,mixed],[u,e,e],[u,clock,{...clock,id:e.id}],
+      [u,sessions(-4,"none")],[u,sessions(50,"running 1 extra")],[u,sessions(50,"none\nignore")],
+      [u,{...clock,content:e.content}],[u,{...e,content:clock.content}],[u,{...e,content:[...e.content,...u.content]}],
+      [u,{...e,output:"tool"}],[u,{...e,call_id:"x"}],[u,{...e,id:u.id}],[u,{...e,role:"assistant"}],
+      [u,bad({turn_id:"other"})],[u,bad({content_item_metadata:[{provenance:{type:"harness",hook:true}}]})],
+      [u,bad({content_item_kinds:["other"]})],[u,e,call,result],[u,trigger,e],
+      [...Array.from({length:33},(_,i)=>user(i)),e]])assert.ok(!check(invalid));
+    assert.ok(!check([u,mixed],next,4));
+    assert.ok(!check([u,mixed],[firstUser,sessions(-20,"none"),...next.slice(2)]));
+    if(completed)assert.ok(!check([u,e],prefix));
+  }
+});

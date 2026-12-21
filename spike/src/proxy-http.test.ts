@@ -837,7 +837,9 @@ for(const variant of ["verified","unknown","wrong-call","early-eof","changed-win
   assert.equal(accepted,variant==="verified"?3:2);
 });
 
-for (const kind of ["client","upstream","eof"]) test("native user batch after a partial event: "+kind,async t=>{
+for (const kind of ["client","upstream","eof","sessions","sessions-upstream","sessions-eof"]) test("native user batch after a partial event: "+kind,async t=>{
+  const sessions=kind.startsWith("sessions");
+  const upstream=kind.endsWith("upstream"),eof=kind.endsWith("eof");
   const turn="01960000-0123-7002-a000-010203040506";
   const initial=[{type:"message",role:"user",id:"msg_01960000-0001-7111-b000-010203040506",content:[{type:"input_text",text:"start"}]}];
   const closed=Promise.withResolvers<void>();
@@ -848,15 +850,15 @@ for (const kind of ["client","upstream","eof"]) test("native user batch after a 
     if(++accepted===1){
       res.on("close",()=>closed.resolve());
       res.write(": ping\n\ndata: {");
-      if(kind==="upstream")setTimeout(()=>res.destroy(),40);
-      if(kind==="eof")res.end();
+      if(upstream)setTimeout(()=>res.destroy(),40);
+      if(eof)res.end();
       return;
     }
     res.end('data: {"type":"response.completed","response":{"id":"success","status":"completed","output":[]}}\n\n');
   },0,[],0,true);
   const first=await guardedResponse(port,turn,initial,"responses",5);
-  if(kind==="upstream")await assert.rejects(buffer(first));
-  else if(kind==="eof")await buffer(first);
+  if(upstream)await assert.rejects(buffer(first));
+  else if(eof)await buffer(first);
   else {await new Promise<void>(r=>first.once("data",()=>r()));first.destroy();}
   await bounded(closed.promise,"client close");
   const now=Date.now(),h=now.toString(16).padStart(12,"0");
@@ -869,8 +871,16 @@ for (const kind of ["client","upstream","eof"]) test("native user batch after a 
   };
   assert.equal(await send(initial),400);
   assert.equal(await send([...initial,{...next[0],internal_chat_message_metadata_passthrough:undefined}]),400);
-  const body=[...initial,...next];
-  assert.deepEqual((await Promise.all([send(body),send(body),send(body)])).sort(),kind==="client"?[200,400,400]:[400,400,400]);
+  const status={...next[0],role:"developer",id:next[0].id.slice(0,-1)+"4",
+    content:[{type:"input_text",text:"<command_sessions>exited; poll to collect 123</command_sessions>"}],
+    internal_chat_message_metadata_passthrough:{turn_id:turn,create_time:now/1000,
+      content_item_kinds:["exec.command_sessions"],content_item_metadata:[{provenance:{type:"harness",hook:false}}]}};
+  if(sessions){
+    assert.equal(await send([...initial,status]),400);
+    assert.equal(await send([...initial,next[0],{...status,content:next[0].content}]),400);
+  }
+  const body=sessions?[...initial,next[0],status]:[...initial,...next];
+  assert.deepEqual((await Promise.all([send(body),send(body),send(body)])).sort(),!upstream&&!eof?[200,400,400]:[400,400,400]);
   assert.equal(await send(body),400);
-  assert.equal(accepted,kind==="client"?2:1);
+  assert.equal(accepted,!upstream&&!eof?2:1);
 });

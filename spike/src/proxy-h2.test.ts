@@ -25,6 +25,7 @@ type Seen = { sessions: number; pings: number; streams: Array<{ headers: http2.I
 
 async function fixture(t: TestContext, handler: (stream: http2.ServerHttp2Stream, headers: http2.IncomingHttpHeaders, seen: Seen) => void, env: Record<string, string> = {}) {
   const root = mkdtempSync(join(tmpdir(), "cam-h2-"));
+  if (env.TEST_DEDICATED) writeFileSync(join(root,"codex-dedicated-http1"),"");
   if (env.TEST_GUARD) writeFileSync(join(root,"codex-stop-replay"),"");
   if (env.TEST_H1_PORT) writeFileSync(join(root,"adaptive-upload-mib"),"1");
   const seen: Seen = { sessions: 0, pings: 0, streams: [] };
@@ -270,4 +271,33 @@ test("image POST uses dedicated H1 and blocks a repeat after partial delivery", 
   assert.equal((await send("two")).status, 400);
   assert.equal(accepted, 2);
   assert.equal(seen.streams.length, 0);
+});
+
+test("dedicated Codex responses use a fresh connection even for a small POST and never replay a reset", async t=>{
+  const received:string[]=[];
+  let connections=0;
+  const h1=http.createServer(async(req,res)=>{
+    let data="";
+    for await(const chunk of req)data+=chunk;
+    received.push(JSON.parse(data).tag);
+    if(received.length===2)req.socket.destroy();
+    else res.end("ok");
+  });
+  h1.on("connection",()=>connections++);
+  await new Promise<void>(resolve=>h1.listen(0,"127.0.0.1",resolve));
+  t.after(()=>{h1.closeAllConnections();h1.close();});
+  const {port,root,seen}=await fixture(t,s=>s.close(http2.constants.NGHTTP2_INTERNAL_ERROR),{
+    TEST_DEDICATED:"1",TEST_GUARD:"1",TEST_H1_PORT:String((h1.address() as {port:number}).port)
+  });
+  for(const [tag,code] of [["one",200],["lost",400],["fresh",200]] as const){
+    const r=await post(port,JSON.stringify({input:[],tag}));
+    assert.equal(r.status,code);
+    if(code===400)assert.equal(JSON.parse(r.body.toString()).error.code,"cam_outcome_unknown");
+  }
+  assert.equal(seen.streams.length,0);
+  assert.deepEqual(received,["one","lost","fresh"]);
+  assert.equal(connections,3);
+  const logs=logLines(root).filter(r=>r.transport==="http");
+  assert.equal(logs.length,3);
+  assert.ok(logs.every(r=>r.setupTrace.choice==="dedicated"&&r.setupTrace.attempts===1));
 });

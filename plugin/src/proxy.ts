@@ -209,6 +209,8 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
   // Experimental, scoped to this data directory. HTTP can convey a terminal
   // error before response headers, unlike a lost WebSocket connection.
   const stopReplay = existsSync(join(root, "codex-stop-replay"));
+  // Profile opt-in for unreliable HTTP/2 paths. Never switch transport by replaying a POST.
+  const dedicated = stopReplay && existsSync(join(root, "codex-dedicated-http1"));
   const network = networkPanel(root);
   const limitBytesH1 = stopReplay ? uploadLimit(root) : 0;
   const interrupted = new LruCache<Fence>(256);
@@ -583,7 +585,8 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     let responseBytes = 0;
     let status = 0;
     let finished = false;
-    const setupTrace: SetupTrace | undefined = guarded ? { attempts: 0, stage: "connect", budget: network.budget, choice: imageRequest ? "image" : undefined, limit: limitBytesH1 } : undefined;
+    const isolatedPost = dedicated && !route.platform && upstream === UPSTREAM_HOST && path === CODEX_BASE + "responses";
+    const setupTrace: SetupTrace | undefined = guarded ? { attempts: 0, stage: "connect", budget: network.budget, choice: imageRequest ? "image" : isolatedPost ? "dedicated" : undefined, limit: limitBytesH1 } : undefined;
     if (setupTrace) network.start(id, setupTrace);
     let extra: Json = setupTrace ? { setupTrace } : {};
     const dumpName = (suffix: string) => join(dumpDir!, `${new Date(started).toISOString().replaceAll(":", "-")}-${id}${suffix}`);
@@ -633,10 +636,11 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
     };
     // Codex CLI 0.179 retries 502, 424 and 409. A local 400 rejects automatic
     // replay without claiming that the provider returned a response.
-    const stop = (undelivered: boolean) => {
+    const stop = (undelivered: boolean, blockedFollowup = false) => {
       const active = setupTrace?.proof === "already-active";
       const code = active ? "cam_request_in_progress" : undelivered ? "cam_not_delivered" : "cam_outcome_unknown";
-      const message = say(currentLang(), active ? "proxy.inProgress" : undelivered ? "proxy.notDelivered" : "proxy.outcomeUnknown");
+      const message = say(currentLang(), active ? "proxy.inProgress" : undelivered ? "proxy.notDelivered" :
+        blockedFollowup ? "proxy.blockedFollowup" : "proxy.outcomeUnknown");
       extra = { ...extra, localStatus: 400, localError: code };
       res.writeHead(400, { "content-type": "application/json", "cache-control": "no-store" });
       res.end(JSON.stringify({ error: { type: "cam_error", code, message } }));
@@ -771,11 +775,13 @@ export async function runProxy(trial?: TransportTrial, observeInput?: (json: str
       if (prior) {
         if ((prior.steer && !streaming) || !provesProgress(prior, history)) {
           if (setupTrace) setupTrace.proof = "unmatched";
-          stop(false);
+          if (prior.steer) extra = { ...extra, steerDeclined: !streaming ? "stream" :
+            !history ? "history" : !history.steering ? "structure" : history.steering.declined ?? "owner" };
+          stop(false, !!prior.steer);
           return;
         }
         if (prior.steer) extra = { ...extra, continuation: "steer",
-          steerProof: history?.steering?.nativeMatch ? "user-metadata" : "stream" };
+          steerProof: history?.steering?.nativeMatch ?? "stream" };
         reserved = prior;
         continuing = true;
         fence = { until: performance.now() + 300_000 };

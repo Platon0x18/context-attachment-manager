@@ -26,6 +26,12 @@ async function trial(mode,port){
   const text=s=>[{type:"text",text:s,text_elements:[]}];
   const seen=[],calls=[];
   const dynamicTools=[{type:"function",name:"lab_check",description:"Return a local test result",inputSchema:{type:"object",properties:{},additionalProperties:false},deferLoading:false}];
+  const interrupt=mode.includes("interrupt");
+  const stopped=Promise.withResolvers();
+  let originalTurn;
+  const clock=mode.includes("clock");
+  const sessions=mode.includes("sessions");
+  const mixed=mode.includes("mixed");
   const pre=mode.includes("after")?1:0;
   const series=mode.includes("series");
   const schedule=["draft","tool","early","opened","draft","before","tool","fragment","batch","draft","tool","opened","early","draft","end"];
@@ -67,6 +73,7 @@ async function trial(mode,port){
       }
       const index=seen.push(input), n=index-pre;
       if (index>1) assert.equal(meta.turn_id,turnId);
+      if(interrupt && n===2)assert.notEqual(meta.turn_id,originalTurn);
       if (process.env.DETAIL) {
         const first=seen[pre]??seen[0];
         console.log("post",n,"window",req.headers["x-codex-window-id"],"inputs",input.length,
@@ -126,12 +133,38 @@ async function trial(mode,port){
       if(n>(withTool?3:2)) return res.writeHead(400).end();
       if(n===1 && !pre && native)assert.equal(input.at(-1).type,"configuration_update");
       if(n===1 && compact)assert.equal(input.at(-1).id,"cmp_lab1");
-      if(n===1 && pre && !compact){assert.equal(input.at(-1).type,'function_call_output');assert(JSON.stringify(input.at(-1).output).includes("LAB_RESULT"));}
-      if(n===2){
+      if(n===1 && sessions){
+        assert.deepEqual(input.at(-1).internal_chat_message_metadata_passthrough.content_item_kinds,["exec.command_sessions"]);
+        assert.match(input.at(-1).content[0].text,/^<command_sessions>running /);
+        assert.equal(input.filter(x=>x.type==="function_call_output").length,mixed?2:1);
+      }else if(n===1 && pre && !compact){
+        if(clock)assert.deepEqual(input.at(-1).internal_chat_message_metadata_passthrough.content_item_kinds,["current_time.reminder"]);
+        const result=input.at(clock?-2:-1);
+        assert.equal(result.type,"function_call_output");
+        assert(JSON.stringify(result.output).includes("LAB_RESULT"));
+      }
+      if(n===2 && interrupt){
+        assert.equal(input.filter(x=>x.role==="user"&&x.content[0].text==="AFTER_STOP").length,1);
+        assert(!input.some(x=>x.call_id==="call_fixture"));
+      }else if(n===2){
         if(twice)assert.equal(input.at(-2).id,"cmp_lab2");
         else assert(isDeepStrictEqual(input.slice(0,seen[pre].length),seen[pre]));
-        assert.equal(input.at(-1).role,"user");
-        assert.equal(input.at(-1).content[0].text,"NEW_STEER_222");
+        if(sessions){
+          const suffix=input.slice(seen[pre].length);
+          if(mode.includes("reason"))assert.equal(suffix.shift().id,"rs_lab");
+          assert.equal(suffix.length,clock?3:2);
+          if(clock)assert.deepEqual(suffix[1].internal_chat_message_metadata_passthrough.content_item_kinds,["current_time.reminder"]);
+          assert.equal(suffix.at(-1).role,"developer");
+          assert.deepEqual(suffix.at(-1).internal_chat_message_metadata_passthrough.content_item_kinds,["exec.command_sessions"]);
+          assert.match(suffix.at(-1).content[0].text,mixed?/running [0-9]+ [|] exited; poll to collect /:/^<command_sessions>exited; poll to collect /);
+        }else if(clock){
+          assert.equal(input.length,seen[pre].length+2);
+          assert.equal(input.at(-1).role,"developer");
+          assert.deepEqual(input.at(-1).internal_chat_message_metadata_passthrough.content_item_kinds,["current_time.reminder"]);
+        }
+        const message=input.at(-1-Number(clock)-Number(sessions));
+        assert.equal(message.role,"user");
+        assert.equal(message.content[0].text,"NEW_STEER_222");
       }
       if(n===3)assert(input.some(x=>x.type==="function_call_output"&&x.call_id==="call_in_lab2"));
       const emit=(type,meta)=>res.write("event: "+type+"\ndata: "+JSON.stringify({type,sequence_number:seq++,...meta})+"\n\n");
@@ -146,7 +179,22 @@ async function trial(mode,port){
         emit("response.output_item.added",{output_index:0,item:{...reasoning,encrypted_content:null}});
         emit("response.output_item.done",{output_index:0,item:reasoning});
       }
+      if(n===0 && sessions){
+        // Only harmless local timers. The CLI creates and updates the status itself.
+        const output=(mixed?[1,7]:[1]).map((seconds,i)=>({
+          type:"function_call",name:"exec_command",id:"fc_timer"+i,call_id:"call_timer"+i,status:"completed",
+          arguments:JSON.stringify({cmd:process.platform==="win32"?"Start-Sleep -Seconds "+seconds:"sleep "+seconds,yield_time_ms:100})
+        }));
+        for(const [output_index,call] of output.entries()){
+          emit("response.output_item.added",{output_index,item:{...call,status:"in_progress",arguments:""}});
+          emit("response.output_item.done",{output_index,item:call});
+        }
+        emit("response.completed",{response:{...r,output}});
+        return res.end();
+      }
       if(n===0||(n===2&&withTool)){
+        // Let the CLI itself attach time reminders to both tool and user inputs.
+        if(clock && n===0)await wait(11100);
         const call={type:"function_call",name:"lab_check",id:"fc_in_lab"+n,call_id:"call_in_lab"+n,
           status:"completed",arguments:"{}"};
         emit("response.output_item.added",{output_index:0,item:{...call,status:"in_progress",arguments:""}});
@@ -169,9 +217,16 @@ async function trial(mode,port){
           emit("response.output_item.added",{output_index:idx,item:pending});
           emit(custom?"response.custom_tool_call_input.delta":"response.function_call_arguments.delta",{item_id:id,output_index:idx,delta:"{"});
         }
-        await wait(180);
+        await wait(clock?11100:sessions?1700:180);
         assert(turnId);
-        await rpc("turn/steer",{threadId,expectedTurnId:turnId,input:text("NEW_STEER_222")});
+        if(interrupt){
+          originalTurn=turnId;
+          await rpc("turn/interrupt",{threadId,turnId});
+          await stopped.promise;
+          await wait(120);
+          assert.equal(seen.length,pre+1);
+          turnId=(await rpc("turn/start",{threadId,input:text("AFTER_STOP")})).turn.id;
+        }else await rpc("turn/steer",{threadId,expectedTurnId:turnId,input:text("NEW_STEER_222")});
         steered=true;
         return;
       }
@@ -183,8 +238,8 @@ async function trial(mode,port){
     const route=registerRoute({platform:"codex",baseUrl:"http://"+addr+":"+p+"/v1"},data);
     const base=mode.startsWith("control")?"http://"+addr+":"+p+"/v1":routeBaseUrl(port,route.id).replace("localhost",addr);
     const provider='model_providers.localcam={name="'+(native?"OpenAI":"Loopback")+'",base_url="'+base+'",wire_api="responses",supports_websockets=false}';
-    client=spawn("codex",["app-server","--stdio","-c","model_auto_compact_token_limit="+(twice?10000:100000),"-c",'model_provider="localcam"',"-c",provider,"-c",'model="gpt-6.2-sol"',"-c",'analytics.enabled=false',"-c",'check_for_update_on_startup=false'],
-     {env:{...env,HOME:home,CODEX_HOME:home+"/codex"},cwd:home,timeout:22000,stdio:["pipe","pipe","pipe"]});
+    client=spawn("codex",["app-server","--stdio",...(clock?["-c","features.current_time_reminder=true"]:[]),"-c","model_auto_compact_token_limit="+(twice?10000:100000),"-c",'model_provider="localcam"',"-c",provider,"-c",'model="gpt-6.2-sol"',"-c",'analytics.enabled=false',"-c",'check_for_update_on_startup=false'],
+     {env:{...env,HOME:home,CODEX_HOME:home+"/codex"},cwd:home,timeout:clock?47000:22000,stdio:["pipe","pipe","pipe"]});
     client.stderr.on("data",c=>{if(process.env.DETAIL) console.log(c.toString().slice(0,250))});
     createInterface({input:client.stdout}).on("line",line=>{
       const x=JSON.parse(line);
@@ -199,23 +254,28 @@ async function trial(mode,port){
         if(x.error)p.reject(new Error(x.error.message));else p.resolve(x.result);
       }
       if(x.method==="item/completed"&&x.params.item.text==="CAM_STEER_OK")seenAnswer=true;
-      if(x.method==="turn/completed")finished.resolve(x.params.turn.status);
+      if(x.method==="turn/completed"){
+        if(interrupt && x.params.turn.id===originalTurn && x.params.turn.status==="interrupted")stopped.resolve();
+        else finished.resolve(x.params.turn.status);
+      }
       if(x.method==="error" && process.env.DETAIL)console.log("error",x.params.error.message.slice(0,250));
     });
     await rpc("initialize",{capabilities:{experimentalApi:true},clientInfo:{name:"cam_lab",title:"CAM Lab",version:"0.1.0"}});
     send({method:"initialized",params:{}});
     threadId=(await rpc("thread/start",{modelProvider:"localcam",model:"gpt-6.2-sol",cwd:home,ephemeral:true,dynamicTools,sandbox:"read-only",approvalPolicy:"never"})).thread.id;
     turnId=(await rpc("turn/start",{threadId,input:text("INITIAL_111")})).turn.id;
-    const status=await Promise.race([finished.promise,wait(12000,"timeout",{ref:false})]);
+    const status=await Promise.race([finished.promise,wait(clock?39000:12000,"timeout",{ref:false})]);
     await wait(130);
     if(problem)throw problem;
     const posts=rows().filter(r=>r.threadId===threadId);
     const pass=series?status==="completed" && seenAnswer && seen.length===schedule.length && calls.length===3 &&
       !queued.length && idsSeen.size===13 && (control ? !posts.length : posts.length===seen.length &&
       posts.filter(p=>p.continuation==="steer").length===11 && posts.every(p=>p.status===200 && p.setupTrace.attempts===1)):
-      calls.length===pre+Number(withTool) && steered && compactions===expectedWindows &&
+      calls.length===(sessions?0:pre)+Number(withTool) && steered && compactions===expectedWindows &&
       seen.length===pre+(withTool?3:2) && status==="completed" && seenAnswer && (control ? !posts.length :
-        posts.length===seen.length+compactions && posts[pre+1+Number(compact)].continuation==="steer" &&
+        posts.length===seen.length+compactions && (interrupt ? !posts[pre+1].continuation : posts[pre+1+Number(compact)].continuation==="steer") &&
+        (!(clock || sessions) || (posts[pre].setupTrace.proof==="steer-native" &&
+          posts[pre+1].steerProof===(sessions?"user-sessions":"user-clock"))) &&
         posts.filter(p=>p.setupTrace.proof==="compaction").length===compactions &&
         posts.every(p=>p.status===200 && p.setupTrace.attempts===1));
     console.log(JSON.stringify({mode,pass,userMessages:idsSeen.size,toolCalls:calls.length,steered,status,seenAnswer,accepted:seen.length+compactions,compactions,cam:summarize(posts)}));
@@ -250,6 +310,18 @@ await run(trial, [
   "steer-native-after-compact-twice-bare-reason-custom",
   "steer-native-after-compact-partial",
   "steer-native-after-compact-reason-function-tool",
+  "control-native-after-clock-bare-tool",
+  "steer-native-after-clock-bare-tool",
+  "control-native-after-sessions-bare",
+  "steer-native-after-sessions-bare",
+  "control-native-after-sessions-mixed-bare-reason-custom-tool",
+  "steer-native-after-sessions-mixed-bare-reason-custom-tool",
+  "steer-native-after-sessions-clock-bare-tool",
+  "control-native-interrupt-bare",
+  "steer-native-interrupt-bare",
+  "steer-native-after-interrupt-partial",
+  "control-native-after-interrupt-bare-reason-custom",
+  "steer-native-after-interrupt-bare-reason-custom",
   "control-native-series",
   "steer-native-series",
 ]);
