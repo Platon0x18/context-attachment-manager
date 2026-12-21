@@ -6,7 +6,8 @@
 // Reusing a connection also saves the TLS handshake every request used to pay (~0.3 s through that proxy).
 // Over a new HTTP/1.1 connection, as before, when the service answers the HTTP/2 offer with HTTP/1.1, for plain-HTTP
 // routes, and with CAM_UPSTREAM_H2=0. A request that certainly never reached the service (no connection could be
-// made, or the service refused the stream) can be retried within a short budget; any other failure goes back to the client, which has
+// made, the service refused the stream, or CAM still holds part of a fixed-length Codex upload) can be retried within
+// a short setup budget. Any other failure goes back to the client, which has
 // its own retries.
 // Input: where to send (host, port, TLS or not, outbound proxy) and the request (method, path, headers, whole body).
 // Output: the answer's status, headers and body stream, and how it went (protocol, connection reused, setup time,
@@ -99,9 +100,22 @@ export const authorityOf = (target: Pick<Target, "host" | "port" | "secure">) =>
 
 const transient = new Set(["EAI_AGAIN", "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "ENETDOWN", "EPIPE"]);
 
-// One setup budget per inbound request. Never time out an accepted turn just to retry it.
+// This proof can only be created by the HTTP/1 writer before the last
+// chunk is handed to Node. A missing finish event alone proves nothing.
+class IncompleteUpload extends Error {
+  readonly code: string;
+  readonly withheld: number;
+  constructor(code: string, withheld: number) {
+    super("Connection lost before the complete request body was submitted");
+    this.code = code;
+    this.withheld = withheld;
+  }
+}
+
+// An incomplete upload can fail long after the initial dial budget ran out.
+// Allow just one fresh connection budget in that case, never a third upload.
 async function withRetry<T>(signal: AbortSignal, attempt: (retry: number, timeout: number) => Promise<T>, budget = 8000): Promise<T> {
-  const deadline = performance.now() + budget;
+  let deadline = performance.now() + budget, restarted = false;
   let last: unknown;
   for (let retry = 0; ; retry++) {
     signal.throwIfAborted();
@@ -111,7 +125,12 @@ async function withRetry<T>(signal: AbortSignal, attempt: (retry: number, timeou
       return await attempt(retry, Math.min(3000, remaining));
     } catch (error) {
       const delay = Math.floor(Math.min(2000, 250 * 2 ** retry) * (0.8 + Math.random() * 0.4));
-      if (!(error as Retryable)?.retryable || retry >= 6 + Math.ceil(Math.max(0, budget - 8000) / 1500) || signal.aborted || performance.now() + delay >= deadline) throw error;
+      if (error instanceof IncompleteUpload) {
+        if (restarted || !transient.has(error.code)) throw error;
+        restarted = true;
+        deadline = performance.now() + budget;
+      } else if (!(error as Retryable)?.retryable) throw error;
+      if (retry >= 6 + Math.ceil(Math.max(0, budget - 8000) / 1500) || signal.aborted || performance.now() + delay >= deadline) throw error;
       last = error;
       await sleep(delay, undefined, { signal });
     }
@@ -135,6 +154,7 @@ export function connectWebSocket(target: Target, signal: AbortSignal) {
 // Per-request counters only. Never retain an Error, body, host or headers here.
 const policy = new AdaptiveUpload();
 export type SetupTrace = {
+  incompleteUploads?: number; withheldBytes?: number;
   idlePings?: number; idleMs?: number;
   limit?: number; sentBytes?: number; writeMs?: number; protocol?: "http/1.1" | "h2";
   media?: string; proof?: string; choice?: "normal" | "size" | "cooldown" | "image" | "dedicated"; attempts: number; stage: "connect" | "dispatch" | "headers" | "refused"; lastFailure?: string; budget?: number; phase?: string; failedAt?: string; proxy?: boolean };
@@ -167,6 +187,11 @@ export function sendUpstream(target: Target, out: Outgoing, signal: AbortSignal,
         const code = (error as NodeJS.ErrnoException)?.code ?? "";
         if (!(error as Retryable)?.retryable) failure();
         if ((error as Retryable)?.retryable && trace.stage !== "connect") trace.stage = "refused";
+        if (error instanceof IncompleteUpload) {
+          trace.stage = "refused";
+          trace.incompleteUploads = (trace.incompleteUploads ?? 0) + 1;
+          trace.withheldBytes = error.withheld;
+        }
         trace.failedAt = trace.phase;
         const reset = (error as { reset?: string })?.reset;
         if (reset && ["H2_INTERNAL_ERROR","H2_PROTOCOL_ERROR","H2_ENHANCE_YOUR_CALM"].includes(reset)) {
@@ -344,20 +369,52 @@ function trackWrite(writer: http.ClientRequest | http2.ClientHttp2Stream, trace?
 
 function onHttp1(socket: net.Socket, target: Target, out: Outgoing, signal: AbortSignal, connectMs: number, trace?: SetupTrace): Promise<Omit<Answer, "retries">> {
   return new Promise((resolve, reject) => {
+    let withheld = 0, stopped = false;
     // No `agent` option: with agent:false Node ignores createConnection and dials the host directly.
     const outbound = http.request({ host: target.host, method: out.method, path: out.path, headers: out.headers, createConnection: () => socket }, (answer) => {
+      stopped = true;
       const back: Record<string, string | string[]> = {};
       for (const [name, value] of Object.entries(answer.headers)) if (value !== undefined && !HOP_BY_HOP.has(name)) back[name] = value;
       answer.on("error", () => {});
       resolve({ status: answer.statusCode ?? 0, headers: back, body: answer, proto: "http/1.1", reused: false, connectMs, cancel: () => outbound.destroy() });
     });
-    outbound.on("error", reject);
+    outbound.on("error", (error: NodeJS.ErrnoException) => {
+      const incomplete = !stopped && withheld > 0 && !signal.aborted && socket.bytesRead === 0;
+      stopped = true;
+      if (!incomplete) return reject(error);
+      outbound.destroy();
+      reject(new IncompleteUpload(error.code ?? "", withheld));
+    });
     const cancel = () => outbound.destroy();
     signal.addEventListener("abort", cancel, { once: true });
     outbound.once("close", () => signal.removeEventListener("abort", cancel));
     if (trace) trace.protocol = "http/1.1";
     trackWrite(outbound, trace);
-    outbound.end(out.body ?? undefined);
+    const body = out.body;
+    const chunk = 64 * 1024;
+    if (!trace || trace.choice === "image" || out.method !== "POST" || !/\/responses(?:\?|$)/.test(out.path) ||
+        !body || body.length <= chunk || outbound.getHeader("content-length") !== String(body.length) ||
+        outbound.hasHeader("transfer-encoding") || outbound.hasHeader("expect")) {
+      outbound.end(body ?? undefined);
+      return;
+    }
+    // Keep unscheduled bytes in CAM. Once end() is called the provider
+    // might receive everything, even if the socket immediately fails.
+    let offset = 0;
+    trace.phase = "upload";
+    const writeNext = (error?: Error | null) => {
+      if (error || stopped || signal.aborted || outbound.destroyed) return;
+      const start = offset;
+      offset = Math.min(start + chunk, body.length);
+      withheld = body.length - offset;
+      if (withheld > 0) {
+        outbound.write(body.subarray(start, offset), writeNext);
+      } else {
+        trace.phase = "request";
+        outbound.end(body.subarray(start));
+      }
+    };
+    writeNext();
   });
 }
 
